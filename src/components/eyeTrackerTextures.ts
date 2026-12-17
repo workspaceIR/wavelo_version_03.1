@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { SpeechSyncFrame } from './speechVisemes';
 import natureAlpinePhotoUrl from '../assets/images/nature_alpine_forest_1797083578201.jpg';
 import natureWaterfallPhotoUrl from '../assets/images/nature_green_waterfall_1797083578953.jpg';
 
@@ -93,6 +94,18 @@ export interface MonitorConversationState {
   readingLineIndex: number;
   activeSiteName?: string;
   turnLabel?: string;
+}
+
+export interface VirtualCursorState {
+  visible: boolean;
+  screen: 'left' | 'center' | 'right';
+  /** Normalized horizontal screen UV [0..1] (left to right) */
+  u: number;
+  /** Normalized vertical screen UV [0..1] (bottom to top) */
+  v: number;
+  clicking: boolean;
+  clickPulse: number;
+  scrollOffset: number;
 }
 
 /**
@@ -515,7 +528,8 @@ export interface DynamicMonitorHandle {
     mode: ResolvedMonitorMode,
     gazeNormU: number,
     gazeNormV: number,
-    conversation?: MonitorConversationState
+    conversation?: MonitorConversationState,
+    virtualCursor?: VirtualCursorState
   ) => void;
   dispose: () => void;
 }
@@ -560,10 +574,18 @@ const MATH_STREAM = [
  * Designed to run smoothly at ~15-18fps staggered across 3 screens with zero UI stutter.
  */
 export function createDynamicMonitorDrawer(
-  screenLabel: string
+  screenLabel: string,
+  slotOverride?: 'left' | 'center' | 'right'
 ): DynamicMonitorHandle {
   const w = 640;
   const h = 360;
+  const monitorSlot: 'left' | 'center' | 'right' =
+    slotOverride ??
+    (screenLabel.includes('L-')
+      ? 'left'
+      : screenLabel.includes('R-')
+        ? 'right'
+        : 'center');
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
@@ -574,6 +596,79 @@ export function createDynamicMonitorDrawer(
   tex.minFilter = THREE.LinearFilter;
   tex.magFilter = THREE.LinearFilter;
   tex.generateMipmaps = false;
+
+  const getLocalCursor = (vc?: VirtualCursorState) => {
+    if (!vc || !vc.visible || vc.screen !== monitorSlot) return null;
+    return {
+      x: Math.max(4, Math.min(w - 4, vc.u * w)),
+      y: Math.max(4, Math.min(h - 4, (1 - vc.v) * h)),
+      clicking: vc.clicking,
+      clickPulse: vc.clickPulse,
+      scrollOffset: vc.scrollOffset,
+    };
+  };
+
+  const drawVirtualOsCursor = (
+    c: CanvasRenderingContext2D,
+    vc?: VirtualCursorState
+  ) => {
+    const cur = getLocalCursor(vc);
+    if (!cur) return;
+
+    // Expanding click ripple ring synchronized with physical index-finger LMB click
+    if (cur.clickPulse > 0.02) {
+      const r = 6 + (1 - cur.clickPulse) * 20;
+      c.save();
+      c.strokeStyle = `rgba(56, 189, 248, ${Math.min(0.95, cur.clickPulse * 0.95)})`;
+      c.lineWidth = 2.2;
+      c.beginPath();
+      c.arc(cur.x, cur.y, r, 0, Math.PI * 2);
+      c.stroke();
+
+      c.fillStyle = `rgba(110, 196, 255, ${cur.clickPulse * 0.25})`;
+      c.beginPath();
+      c.arc(cur.x, cur.y, r * 0.65, 0, Math.PI * 2);
+      c.fill();
+      c.restore();
+    }
+
+    // Soft hover halo beneath tip
+    c.save();
+    c.fillStyle = cur.clicking
+      ? 'rgba(56, 189, 248, 0.35)'
+      : 'rgba(110, 196, 255, 0.16)';
+    c.beginPath();
+    c.arc(cur.x, cur.y, cur.clicking ? 7 : 10, 0, Math.PI * 2);
+    c.fill();
+
+    // Crisp black-outlined white OS pointer arrow
+    const scale = cur.clicking ? 0.86 : 1.0;
+    c.translate(cur.x, cur.y);
+    c.scale(scale, scale);
+
+    c.shadowColor = 'rgba(0, 0, 0, 0.45)';
+    c.shadowBlur = 4;
+    c.shadowOffsetX = 1;
+    c.shadowOffsetY = 2;
+
+    c.beginPath();
+    c.moveTo(0, 0);
+    c.lineTo(0, 18);
+    c.lineTo(4.5, 13.5);
+    c.lineTo(7.8, 20.5);
+    c.lineTo(10.5, 19.2);
+    c.lineTo(7.2, 12.2);
+    c.lineTo(13, 12.0);
+    c.closePath();
+
+    c.fillStyle = '#ffffff';
+    c.fill();
+    c.shadowColor = 'transparent';
+    c.lineWidth = 1.6;
+    c.strokeStyle = '#0b1623';
+    c.stroke();
+    c.restore();
+  };
 
   const drawFrameBase = (
     c: CanvasRenderingContext2D,
@@ -633,7 +728,14 @@ export function createDynamicMonitorDrawer(
     c.fillText('WAVELO OPTICAL · 240Hz', w - 144, h - 10);
   };
 
-  const drawCodeMode = (c: CanvasRenderingContext2D, timeSec: number) => {
+  const drawCodeMode = (
+    c: CanvasRenderingContext2D,
+    timeSec: number,
+    virtualCursor?: VirtualCursorState
+  ) => {
+    const cur = getLocalCursor(virtualCursor);
+    const wheelShift = virtualCursor ? virtualCursor.scrollOffset : 0;
+
     // Authentic VS Code Dark+ Workspace
     c.fillStyle = '#1e1e1e';
     c.fillRect(0, 0, w, h);
@@ -704,11 +806,22 @@ export function createDynamicMonitorDrawer(
     for (let f = 0; f < vsTree.length; f++) {
       const row = vsTree[f];
       const ry = 74 + f * 20;
-      if (row.active) {
-        c.fillStyle = '#37373d';
+      const isHovered =
+        cur !== null &&
+        cur.x >= 30 &&
+        cur.x <= 152 &&
+        cur.y >= ry - 13 &&
+        cur.y <= ry + 6;
+      if (row.active || isHovered) {
+        c.fillStyle = row.active ? '#37373d' : '#2a2d2e';
         c.fillRect(30, ry - 13, 122, 19);
       }
-      c.fillStyle = row.active ? '#ffffff' : row.folder ? '#d4d4d4' : '#9cdcfe';
+      c.fillStyle =
+        row.active || isHovered
+          ? '#ffffff'
+          : row.folder
+            ? '#d4d4d4'
+            : '#9cdcfe';
       c.font = row.folder ? '700 9.5px monospace' : '500 9.5px monospace';
       c.fillText(row.label, row.indent, ry, 102);
     }
@@ -737,13 +850,19 @@ export function createDynamicMonitorDrawer(
     for (let t = 0; t < vsTabs.length; t++) {
       const tx = edX + t * 136;
       const isAct = t === 0;
-      c.fillStyle = isAct ? '#1e1e1e' : '#2d2d2d';
+      const isTabHover =
+        cur !== null &&
+        cur.x >= tx &&
+        cur.x <= tx + 135 &&
+        cur.y >= 24 &&
+        cur.y <= 48;
+      c.fillStyle = isAct ? '#1e1e1e' : isTabHover ? '#38383a' : '#2d2d2d';
       c.fillRect(tx, 24, 135, 24);
-      if (isAct) {
-        c.fillStyle = '#007acc';
+      if (isAct || isTabHover) {
+        c.fillStyle = isAct ? '#007acc' : '#5bb0f0';
         c.fillRect(tx, 24, 135, 2);
       }
-      c.fillStyle = isAct ? '#ffffff' : '#969696';
+      c.fillStyle = isAct || isTabHover ? '#ffffff' : '#969696';
       c.font = '500 9.5px monospace';
       c.fillText(vsTabs[t], tx + 10, 40, 118);
     }
@@ -755,7 +874,7 @@ export function createDynamicMonitorDrawer(
     c.font = '500 9px monospace';
     c.fillText('src  >  alpine_research.py  >  analyze_watershed_research()', edX + 10, 60);
 
-    // 5. Code Editor Area (y: 66..244)
+    // 5. Code Editor Area (y: 66..244) synced with physical mouse scroll wheel
     c.save();
     c.beginPath();
     c.rect(edX, 66, edW - 36, 178);
@@ -763,7 +882,7 @@ export function createDynamicMonitorDrawer(
 
     const lineH = 19;
     const totalScrollH = CODE_LINES.length * lineH;
-    const scrollPx = (timeSec * 14) % totalScrollH;
+    const scrollPx = (timeSec * 12 + wheelShift * 26) % totalScrollH;
     const activeLine = Math.floor(timeSec * 1.6) % CODE_LINES.length;
 
     for (let repeat = 0; repeat < 2; repeat++) {
@@ -771,10 +890,17 @@ export function createDynamicMonitorDrawer(
         const y = 84 + i * lineH + repeat * totalScrollH - scrollPx;
         if (y < 60 || y > 246) continue;
 
-        if (i === activeLine) {
-          c.fillStyle = '#28282b';
+        const isLineHover =
+          cur !== null &&
+          cur.x >= edX &&
+          cur.x <= w - 36 &&
+          cur.y >= y - 13 &&
+          cur.y <= y + 6;
+
+        if (i === activeLine || isLineHover) {
+          c.fillStyle = i === activeLine ? '#28282b' : '#24292f';
           c.fillRect(edX, y - 13, edW - 36, lineH);
-          c.strokeStyle = '#3a3a40';
+          c.strokeStyle = i === activeLine ? '#3a3a40' : '#007acc';
           c.strokeRect(edX, y - 13, edW - 36, lineH);
         }
 
@@ -812,7 +938,7 @@ export function createDynamicMonitorDrawer(
     c.fillStyle = '#1b1b1c';
     c.fillRect(w - 36, 66, 36, 178);
     c.fillStyle = 'rgba(255, 255, 255, 0.08)';
-    c.fillRect(w - 35, 76 + ((timeSec * 6) % 70), 34, 42);
+    c.fillRect(w - 35, 76 + ((scrollPx * 0.25) % 85), 34, 42);
     for (let m = 0; m < 18; m++) {
       c.fillStyle = m % 4 === 0 ? '#569cd6' : m % 3 === 0 ? '#ce9178' : '#555555';
       c.fillRect(w - 31, 72 + m * 8, 12 + ((m * 7) % 16), 3);
@@ -1269,10 +1395,14 @@ export function createDynamicMonitorDrawer(
   const drawWebsiteMode = (
     c: CanvasRenderingContext2D,
     timeSec: number,
-    conversation?: MonitorConversationState
+    conversation?: MonitorConversationState,
+    virtualCursor?: VirtualCursorState
   ) => {
+    const cur = getLocalCursor(virtualCursor);
     const activePara =
       conversation?.readingLineIndex ?? Math.floor(timeSec / 3.4) % 3;
+    const wheelScroll =
+      virtualCursor ? Math.sin(virtualCursor.scrollOffset * 0.45) * 18 + 18 : 0;
 
     // Classic Wikipedia White Article Canvas
     c.fillStyle = '#ffffff';
@@ -1303,7 +1433,7 @@ export function createDynamicMonitorDrawer(
     c.fillText('The Free Encyclopedia', 54, 77);
     c.textAlign = 'left';
 
-    // Sidebar Navigation Links
+    // Sidebar Navigation Links (with interactive mouse hover highlight)
     const wikiNav = [
       'Main page',
       'Contents',
@@ -1315,9 +1445,21 @@ export function createDynamicMonitorDrawer(
       'Download PDF',
     ];
     for (let n = 0; n < wikiNav.length; n++) {
-      c.fillStyle = n === 1 ? '#202122' : '#3366cc';
-      c.font = n === 1 ? '700 9.5px sans-serif' : '400 9.5px sans-serif';
-      c.fillText(wikiNav[n], 12, 102 + n * 18);
+      const ny = 102 + n * 18;
+      const navHovered =
+        cur !== null &&
+        cur.x >= 8 &&
+        cur.x <= 104 &&
+        cur.y >= ny - 12 &&
+        cur.y <= ny + 5;
+      if (navHovered) {
+        c.fillStyle = 'rgba(51, 102, 204, 0.12)';
+        c.fillRect(6, ny - 11, 96, 16);
+      }
+      c.fillStyle = navHovered ? '#0645ad' : n === 1 ? '#202122' : '#3366cc';
+      c.font =
+        n === 1 || navHovered ? '700 9.5px sans-serif' : '400 9.5px sans-serif';
+      c.fillText(wikiNav[n], 12, ny);
     }
 
     // Top Wikipedia Header Bar (Browser URL + Search Box)
@@ -1349,7 +1491,7 @@ export function createDynamicMonitorDrawer(
 
     // Article Heading (Georgia serif)
     const bodyX = 122;
-    const bodyW = 330;
+    const bodyW = 326;
     c.fillStyle = '#000000';
     c.font = '400 20px Georgia, serif';
     c.fillText('Alpine forest watershed', bodyX, 58);
@@ -1360,7 +1502,7 @@ export function createDynamicMonitorDrawer(
     c.font = '400 9.5px sans-serif';
     c.fillText('From Wikipedia, the free encyclopedia', bodyX, 78);
 
-    // Main Encyclopedia Article Paragraphs
+    // Main Encyclopedia Article Paragraphs (scrollable via physical mouse wheel)
     const wikiParas = [
       {
         heading: '',
@@ -1376,10 +1518,21 @@ export function createDynamicMonitorDrawer(
       },
     ];
 
-    let curY = 98;
+    c.save();
+    c.beginPath();
+    c.rect(bodyX - 6, 84, bodyW + 14, h - 106);
+    c.clip();
+
+    let curY = 98 - wheelScroll;
     for (let p = 0; p < wikiParas.length; p++) {
       const para = wikiParas[p];
       const isFocused = p === activePara;
+      const paraHovered =
+        cur !== null &&
+        cur.x >= bodyX - 4 &&
+        cur.x <= bodyX + bodyW + 4 &&
+        cur.y >= curY - 12 &&
+        cur.y <= curY + (p === 0 ? 74 : 66);
 
       if (para.heading) {
         c.fillStyle = '#000000';
@@ -1390,8 +1543,10 @@ export function createDynamicMonitorDrawer(
         curY += 18;
       }
 
-      if (isFocused) {
-        c.fillStyle = 'rgba(51, 102, 204, 0.08)';
+      if (isFocused || paraHovered) {
+        c.fillStyle = paraHovered
+          ? 'rgba(51, 102, 204, 0.13)'
+          : 'rgba(51, 102, 204, 0.08)';
         c.fillRect(bodyX - 4, curY - 12, bodyW + 8, p === 0 ? 74 : 52);
         c.fillStyle = '#3366cc';
         c.fillRect(bodyX - 4, curY - 12, 2.5, p === 0 ? 74 : 52);
@@ -1402,11 +1557,18 @@ export function createDynamicMonitorDrawer(
       drawWrappedText(c, para.text, bodyX, curY, bodyW, 15, p === 0 ? 5 : 4);
       curY += p === 0 ? 84 : 58;
     }
+    c.restore();
+
+    // Subtle browser scrollbar indicator for article column
+    c.fillStyle = '#eaecf0';
+    c.fillRect(454, 84, 5, h - 108);
+    c.fillStyle = '#a2a9b1';
+    c.fillRect(454, 86 + (wheelScroll / 36) * (h - 165), 5, 52);
 
     // Blue inline citation links hint
     c.fillStyle = '#3366cc';
     c.font = '400 9px sans-serif';
-    c.fillText('[1] Alpine Ecology Journal   [2] Hydrology Atlas   [3] Eco-Sensor Lab', bodyX, h - 14);
+    c.fillText('[1] Alpine Ecology Journal   [2] Hydrology Atlas   [3] Eco-Sensor Lab', bodyX, h - 10);
 
     // Classic Right-Side Wikipedia Infobox (#f8f9fa)
     const boxX = 466;
@@ -1452,6 +1614,16 @@ export function createDynamicMonitorDrawer(
     ];
     for (let r = 0; r < infoRows.length; r++) {
       const ry = 214 + r * 20;
+      const rowHovered =
+        cur !== null &&
+        cur.x >= boxX + 6 &&
+        cur.x <= boxX + boxW - 6 &&
+        cur.y >= ry - 11 &&
+        cur.y <= ry + 7;
+      if (rowHovered) {
+        c.fillStyle = 'rgba(51, 102, 204, 0.12)';
+        c.fillRect(boxX + 6, ry - 11, boxW - 12, 18);
+      }
       c.fillStyle = '#eaecf0';
       c.fillRect(boxX + 6, ry - 11, boxW - 12, 1);
       c.fillStyle = '#202122';
@@ -1466,8 +1638,10 @@ export function createDynamicMonitorDrawer(
   const drawWebShowcaseMode = (
     c: CanvasRenderingContext2D,
     timeSec: number,
-    conversation?: MonitorConversationState
+    conversation?: MonitorConversationState,
+    virtualCursor?: VirtualCursorState
   ) => {
+    const cur = getLocalCursor(virtualCursor);
     // Full-Frame High-Resolution Nature Photography Viewer on Center Monitor
     const photoIdx = Math.floor(timeSec / 9.5) % 2;
     const isAlpine = photoIdx === 0;
@@ -1508,6 +1682,26 @@ export function createDynamicMonitorDrawer(
       28
     );
 
+    // Top-right specimen selector strip (reacts to virtual cursor hover)
+    const tabLabels = ['01 ALPINE', '02 WATERFALL'];
+    for (let i = 0; i < 2; i++) {
+      const bx = w - 182 + i * 84;
+      const hovered =
+        cur !== null && cur.x >= bx && cur.x <= bx + 78 && cur.y >= 12 && cur.y <= 34;
+      const active = photoIdx === i;
+      c.fillStyle = active
+        ? 'rgba(16, 185, 129, 0.88)'
+        : hovered
+          ? 'rgba(110, 231, 183, 0.32)'
+          : 'rgba(6, 22, 20, 0.78)';
+      c.beginPath();
+      c.roundRect(bx, 12, 78, 22, 5);
+      c.fill();
+      c.fillStyle = active ? '#042f2e' : '#a7f3d0';
+      c.font = '700 9px monospace';
+      c.fillText(tabLabels[i], bx + 8, 26);
+    }
+
     // Bottom Specimen Research Caption
     c.fillStyle = '#ffffff';
     c.font = '700 15px Inter, system-ui, sans-serif';
@@ -1528,22 +1722,28 @@ export function createDynamicMonitorDrawer(
       h - 13
     );
 
-    if (conversation?.mood === 'happy') {
+    if (conversation?.mood === 'happy' || cur?.clicking) {
       c.fillStyle = 'rgba(16, 185, 129, 0.88)';
       c.beginPath();
       c.roundRect(w - 150, h - 38, 134, 22, 5);
       c.fill();
       c.fillStyle = '#042f2e';
       c.font = '800 9.5px monospace';
-      c.fillText('INSPECTING SPECIMEN', w - 140, h - 23);
+      c.fillText(
+        cur?.clicking ? 'SAMPLING PIXEL' : 'INSPECTING SPECIMEN',
+        w - 140,
+        h - 23
+      );
     }
   };
 
   const drawDialogueMode = (
     c: CanvasRenderingContext2D,
     timeSec: number,
-    conversation?: MonitorConversationState
+    conversation?: MonitorConversationState,
+    virtualCursor?: VirtualCursorState
   ) => {
+    const cur = getLocalCursor(virtualCursor);
     const webTopicIdx = Math.floor((timeSec + 1.6) / 6.8) % 3;
     const topicUrls = [
       'https://techpulse.news/ai-optics',
@@ -1586,11 +1786,21 @@ export function createDynamicMonitorDrawer(
     for (let t = 0; t < topicTabs.length; t++) {
       const tx = 14 + t * 94;
       const sel = t === webTopicIdx;
-      c.fillStyle = sel ? '#1d5b8c' : 'rgba(19, 43, 68, 0.85)';
+      const tabHover =
+        cur !== null &&
+        cur.x >= tx &&
+        cur.x <= tx + 88 &&
+        cur.y >= 37 &&
+        cur.y <= 59;
+      c.fillStyle = sel
+        ? '#1d5b8c'
+        : tabHover
+          ? 'rgba(43, 113, 168, 0.65)'
+          : 'rgba(19, 43, 68, 0.85)';
       c.beginPath();
       c.roundRect(tx, 37, 88, 22, 5);
       c.fill();
-      c.fillStyle = sel ? '#ffffff' : '#8cc9f8';
+      c.fillStyle = sel || tabHover ? '#ffffff' : '#8cc9f8';
       c.font = '700 10px Inter, system-ui, sans-serif';
       c.fillText(topicTabs[t], tx + 10, 51);
     }
@@ -1779,14 +1989,17 @@ export function createDynamicMonitorDrawer(
     mode: ResolvedMonitorMode,
     gazeNormU: number,
     gazeNormV: number,
-    conversation?: MonitorConversationState
+    conversation?: MonitorConversationState,
+    virtualCursor?: VirtualCursorState
   ) => {
     if (!ctx) return;
-    if (mode === 'website') drawWebsiteMode(ctx, timeSec, conversation);
+    if (mode === 'website')
+      drawWebsiteMode(ctx, timeSec, conversation, virtualCursor);
     else if (mode === 'web_showcase')
-      drawWebShowcaseMode(ctx, timeSec, conversation);
-    else if (mode === 'dialogue') drawDialogueMode(ctx, timeSec, conversation);
-    else if (mode === 'code') drawCodeMode(ctx, timeSec);
+      drawWebShowcaseMode(ctx, timeSec, conversation, virtualCursor);
+    else if (mode === 'dialogue')
+      drawDialogueMode(ctx, timeSec, conversation, virtualCursor);
+    else if (mode === 'code') drawCodeMode(ctx, timeSec, virtualCursor);
     else if (mode === 'math') drawMathMode(ctx, timeSec);
     else if (mode === 'eye_scan') {
       drawEyeScanMode(ctx, timeSec, gazeNormU, gazeNormV);
@@ -1809,6 +2022,9 @@ export function createDynamicMonitorDrawer(
       }
     } else if (mode === 'video') drawVideoMode(ctx, timeSec);
     else drawDiagramMode(ctx, timeSec, gazeNormU);
+
+    // Overlay synchronized OS Virtual Mouse Cursor & click ripple onto active screen
+    drawVirtualOsCursor(ctx, virtualCursor);
     tex.needsUpdate = true;
   };
 
@@ -1828,18 +2044,21 @@ export interface HologramSpeechHandle {
     timeSec: number,
     speaker: 'camera' | 'operator' | 'reading',
     text: string,
-    mood: 'neutral' | 'happy' | 'sad' | 'curious'
+    mood: 'neutral' | 'happy' | 'sad' | 'curious',
+    activeWordIndex?: number,
+    speechFrame?: SpeechSyncFrame
   ) => void;
   dispose: () => void;
 }
 
 /**
- * Compact translucent 3D holographic speech banner mounted above the WaveloT camera
- * so viewers immediately see when the camera is speaking/answering vs when the character responds.
+ * Compact translucent 3D holographic speech banner mounted directly above the WaveloT camera.
+ * Renders progressive word-by-word appearance, progressive line filling, and current-word
+ * highlighting driven strictly by the shared `SpeechSyncFrame` clock.
  */
 export function createHologramSpeechDrawer(): HologramSpeechHandle {
-  const w = 512;
-  const h = 136;
+  const w = 560;
+  const h = 152;
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
@@ -1851,40 +2070,178 @@ export function createHologramSpeechDrawer(): HologramSpeechHandle {
   tex.magFilter = THREE.LinearFilter;
   tex.generateMipmaps = false;
 
-  const drawWrapped = (
+  interface LaidOutToken {
+    wordIdx: number;
+    token: string;
+    x: number;
+    width: number;
+  }
+
+  const drawProgressiveLines = (
     c: CanvasRenderingContext2D,
     text: string,
     x: number,
     y: number,
     maxWidth: number,
-    lineHeight: number
+    lineHeight: number,
+    speaker: 'camera' | 'operator' | 'reading',
+    activeWordIdx: number,
+    speechFrame?: SpeechSyncFrame
   ) => {
-    const words = text.split(' ');
-    let line = '';
-    let row = 0;
+    const words = text.trim().split(/\s+/).filter(Boolean);
+    if (words.length === 0) return;
+
+    const spaceW = c.measureText(' ').width;
+    const lines: LaidOutToken[][] = [[]];
+    let curX = x;
+
     for (let i = 0; i < words.length; i++) {
-      const test = line ? `${line} ${words[i]}` : words[i];
-      if (c.measureText(test).width > maxWidth && line) {
-        c.fillText(line, x, y + row * lineHeight);
-        line = words[i];
-        row++;
-        if (row >= 1) {
-          const rest = [line, ...words.slice(i + 1)].join(' ');
-          c.fillText(rest, x, y + row * lineHeight, maxWidth);
-          return;
+      const token =
+        i === 0
+          ? `“${words[i]}`
+          : i === words.length - 1
+            ? `${words[i]}”`
+            : words[i];
+      const measuredW = c.measureText(token).width;
+      const clampedW = Math.min(measuredW, maxWidth);
+
+      if (curX > x && curX + clampedW > x + maxWidth) {
+        lines.push([]);
+        curX = x;
+      }
+
+      lines[lines.length - 1].push({
+        wordIdx: i,
+        token,
+        x: curX,
+        width: clampedW,
+      });
+      curX += clampedW + spaceW;
+    }
+
+    const isSyncedSpeech = Boolean(
+      speechFrame &&
+        speaker !== 'reading' &&
+        speechFrame.playbackState !== 'idle' &&
+        speechFrame.timeline.text === text
+    );
+
+    const effActiveIdx = isSyncedSpeech
+      ? speechFrame!.activeWordIndex
+      : activeWordIdx;
+
+    const effVisibleCount = isSyncedSpeech
+      ? speechFrame!.playbackState === 'completed'
+        ? words.length
+        : Math.max(0, speechFrame!.visibleWordCount)
+      : words.length;
+
+    // Track which wrapped line holds the active word so 2-line viewport slides smoothly
+    let activeLineIdx = 0;
+    if (effActiveIdx >= 0) {
+      for (let l = 0; l < lines.length; l++) {
+        const lineTokens = lines[l];
+        for (let t = 0; t < lineTokens.length; t++) {
+          if (lineTokens[t].wordIdx === effActiveIdx) {
+            activeLineIdx = l;
+            break;
+          }
         }
-      } else {
-        line = test;
+      }
+    } else if (isSyncedSpeech && effVisibleCount > 0) {
+      const lastVis = effVisibleCount - 1;
+      for (let l = 0; l < lines.length; l++) {
+        if (lines[l].some((tok) => tok.wordIdx === lastVis)) {
+          activeLineIdx = l;
+          break;
+        }
       }
     }
-    if (line) c.fillText(line, x, y + row * lineHeight, maxWidth);
+
+    const maxVisibleLines = 2;
+    const startLine =
+      lines.length <= maxVisibleLines
+        ? 0
+        : Math.max(
+            0,
+            Math.min(lines.length - maxVisibleLines, activeLineIdx - 1)
+          );
+    const endLine = Math.min(lines.length - 1, startLine + maxVisibleLines - 1);
+
+    const isCam = speaker === 'camera';
+    const pillBg = isCam
+      ? 'rgba(52, 211, 153, 0.28)'
+      : 'rgba(110, 196, 255, 0.30)';
+    const pillBorder = isCam
+      ? 'rgba(52, 211, 153, 0.65)'
+      : 'rgba(125, 211, 252, 0.68)';
+    const activeFill = isCam ? '#6ee7b7' : '#7dd3fc';
+
+    c.save();
+    c.beginPath();
+    c.rect(x - 6, y - 22, maxWidth + 12, maxVisibleLines * lineHeight + 16);
+    c.clip();
+
+    for (let l = startLine; l <= endLine; l++) {
+      const rowOffset = l - startLine;
+      const drawY = y + rowOffset * lineHeight;
+      const lineTokens = lines[l];
+
+      for (let t = 0; t < lineTokens.length; t++) {
+        const item = lineTokens[t];
+        if (isSyncedSpeech && item.wordIdx >= effVisibleCount) {
+          continue;
+        }
+
+        const isCompleted = speechFrame?.playbackState === 'completed';
+        const isActiveWord =
+          !isCompleted &&
+          effActiveIdx >= 0 &&
+          item.wordIdx === effActiveIdx;
+
+        // Smooth fade-in of newly revealed word
+        let wordAlpha = 0.94;
+        if (isSyncedSpeech && !isCompleted && isActiveWord && speechFrame) {
+          wordAlpha = speechFrame.isWordPause
+            ? 0.92
+            : Math.min(1, 0.42 + speechFrame.wordProgress * 1.45);
+        }
+
+        c.globalAlpha = wordAlpha;
+        if (isActiveWord) {
+          c.fillStyle = pillBg;
+          c.strokeStyle = pillBorder;
+          c.lineWidth = 1.2;
+          c.beginPath();
+          c.roundRect(item.x - 4, drawY - 18, item.width + 8, 23, 5);
+          c.fill();
+          c.stroke();
+          c.fillStyle = activeFill;
+        } else {
+          c.fillStyle = '#f8fafc';
+        }
+
+        c.fillText(item.token, item.x, drawY, maxWidth);
+      }
+    }
+
+    c.restore();
+    c.globalAlpha = 1;
+
+    // Subtle scroll continuation hint only when scrolled or idle long reading line
+    if (endLine < lines.length - 1 && !isSyncedSpeech) {
+      c.fillStyle = '#94a3b8';
+      c.fillText('…', x + maxWidth - 14, y + lineHeight + 4);
+    }
   };
 
   const draw = (
     timeSec: number,
     speaker: 'camera' | 'operator' | 'reading',
     text: string,
-    mood: 'neutral' | 'happy' | 'sad' | 'curious'
+    mood: 'neutral' | 'happy' | 'sad' | 'curious',
+    activeWordIndex = -1,
+    speechFrame?: SpeechSyncFrame
   ) => {
     if (!ctx) return;
     ctx.clearRect(0, 0, w, h);
@@ -1914,27 +2271,59 @@ export function createHologramSpeechDrawer(): HologramSpeechHandle {
     ctx.closePath();
     ctx.fill();
 
-    // Header badge + audio/research waveform
+    const sentenceTotal = speechFrame?.timeline.sentences.length ?? 0;
+    const sentenceCur = Math.min(
+      Math.max(1, (speechFrame?.activeSentenceIndex ?? 0) + 1),
+      Math.max(1, sentenceTotal)
+    );
+    const playbackActivelyPlaying =
+      !isReading && speechFrame?.playbackState === 'playing';
+    const stateTag =
+      speechFrame?.playbackState === 'paused'
+        ? ' · PAUSED'
+        : speechFrame?.playbackState === 'completed'
+          ? ' · DONE'
+          : '';
+
+    // Header badge + sentence counter + waveform synced to playback state
     ctx.fillStyle = accent;
     ctx.font = '800 13px monospace';
     const header = isCam
-      ? 'WAVELO CAMERA · SPEAKING'
+      ? `WAVELO CAMERA · SPEAKING${stateTag}`
       : isReading
         ? 'CHARACTER · RESEARCHING SCREENS'
-        : `CHARACTER (${mood.toUpperCase()}) · REPLYING`;
-    ctx.fillText(header, 22, 32);
+        : `CHARACTER (${mood.toUpperCase()}) · REPLYING${stateTag}`;
+    ctx.fillText(header, 22, 33);
+
+    if (!isReading && sentenceTotal > 1) {
+      ctx.fillStyle = 'rgba(248, 250, 252, 0.72)';
+      ctx.font = '700 11px monospace';
+      ctx.fillText(`${sentenceCur}/${sentenceTotal}`, w - 112, 33);
+    }
 
     for (let b = 0; b < 6; b++) {
       const bh = isReading
-        ? 4 + Math.abs(Math.sin(timeSec * 3.5 + b * 0.6)) * 5
-        : 5 + Math.abs(Math.sin(timeSec * 10 + b * 0.8)) * 12;
+        ? 4 + Math.abs(Math.sin(timeSec * 3.5 + b * 0.6)) * 4
+        : playbackActivelyPlaying
+          ? 5 + Math.abs(Math.sin(timeSec * 10 + b * 0.8)) * 12
+          : 3.5;
       ctx.fillStyle = accent;
-      ctx.fillRect(w - 72 + b * 8, 28 - bh * 0.5, 4.5, bh);
+      ctx.fillRect(w - 72 + b * 8, 29 - bh * 0.5, 4.5, bh);
     }
 
     ctx.fillStyle = '#f8fafc';
     ctx.font = '600 18px Inter, system-ui, sans-serif';
-    drawWrapped(ctx, `“${text}”`, 22, 66, w - 44, 25);
+    drawProgressiveLines(
+      ctx,
+      text,
+      24,
+      68,
+      w - 48,
+      27,
+      speaker,
+      activeWordIndex,
+      speechFrame
+    );
 
     tex.needsUpdate = true;
   };

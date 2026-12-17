@@ -121,6 +121,53 @@
   animation: wavelo-wave-trace 1.6s ease-in-out infinite;
 }
 
+@keyframes wavelo-double-tap-ring {
+  0% {
+    transform: scale(0.65);
+    opacity: 0.9;
+  }
+  28% {
+    transform: scale(1.18);
+    opacity: 0;
+  }
+  38% {
+    transform: scale(0.65);
+    opacity: 0.9;
+  }
+  68% {
+    transform: scale(1.25);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.25);
+    opacity: 0;
+  }
+}
+
+@keyframes wavelo-double-tap-finger {
+  0%,
+  18%,
+  36%,
+  56%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  10%,
+  44% {
+    transform: translate3d(0, 1.5px, 0) scale(0.92);
+  }
+}
+
+.animate-double-tap-ring {
+  transform-origin: center;
+  animation: wavelo-double-tap-ring 2.2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.animate-double-tap-finger {
+  transform-origin: 18px 18px;
+  animation: wavelo-double-tap-finger 2.2s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
@@ -130,7 +177,9 @@
   .animate-spin-slow,
   .animate-iris-scan,
   .animate-iris-pulse,
-  .animate-wave-trace {
+  .animate-wave-trace,
+  .animate-double-tap-ring,
+  .animate-double-tap-finger {
     animation: none;
   }
 }

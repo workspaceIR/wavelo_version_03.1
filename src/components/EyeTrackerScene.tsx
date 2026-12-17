@@ -8,9 +8,13 @@ import {
   Crosshair,
   Eye,
   EyeOff,
+  Hand,
+  Keyboard,
+  Lock,
   Maximize2,
   MessageSquare,
   Monitor,
+  Mouse,
   MousePointer2,
   MoveHorizontal,
   Pause,
@@ -18,7 +22,10 @@ import {
   RotateCcw,
   Shuffle,
   SlidersHorizontal,
+  Unlock,
   Video,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import {
   createDeviceWaveloBadgeTexture,
@@ -34,16 +41,42 @@ import {
   MonitorConversationState,
   onNaturePhotosReady,
   ResolvedMonitorMode,
+  VirtualCursorState,
 } from './eyeTrackerTextures';
-import { createRealisticOperator, OperatorMood } from './realisticOperator';
+import {
+  createRealisticOperator,
+  OperatorActivity,
+  OperatorMood,
+} from './realisticOperator';
+import {
+  createSpeechPlaybackController,
+  SpeechPlaybackState,
+} from './speechVisemes';
+import {
+  buildWorkstationFitPoints,
+  computeBehindUserCameraPose,
+  DEFAULT_WORKSTATION_DIMENSIONS,
+  DESKTOP_FOV_DEG,
+  ResponsiveCameraPose,
+} from './workstationCamera';
+import {
+  createMobileExplorationStateMachine,
+  createTouchDoubleTapDetector,
+  DEFAULT_MOBILE_INACTIVITY_MS,
+  isMobileExplorationContext,
+  MobileExplorationState,
+  MobileExplorationStateMachine,
+} from './mobileExplorationStateMachine';
 import { EyeTrackingLoader } from './EyeTrackingLoader';
+import { MobileExploreGlassHint } from './MobileExploreGlassHint';
 
 export type CameraPresetId =
   | 'behind_user'
   | 'camera_chase'
   | 'camera_closeup'
   | 'overhead'
-  | 'operator_face';
+  | 'operator_face'
+  | 'hands_desk';
 export type SceneModeId = 'calibration' | 'sweep' | 'cursor' | 'exploded';
 export type FinishThemeId = 'wave' | 'orange' | 'ash' | 'obsidian' | 'teal';
 export type BackdropThemeId = 'dawn' | 'gallery' | 'lab' | 'warm';
@@ -53,6 +86,7 @@ export type ReticleStyleId =
   | 'precision_dot'
   | 'heatmap_pulse';
 export type InteractionMoodMode = 'auto' | 'curious' | 'happy' | 'sad';
+export type OperatorActivityMode = 'auto' | 'typing' | 'mouse' | 'speaking';
 
 export interface EyeTrackerSceneCopy {
   badge: string;
@@ -66,6 +100,8 @@ export interface EyeTrackerSceneCopy {
   modeExploded: string;
   pauseLabel: string;
   resumeLabel: string;
+  voiceOnLabel?: string;
+  voiceOffLabel?: string;
   beamsLabel: string;
   cameraLabel: string;
   camBehindUser: string;
@@ -73,6 +109,18 @@ export interface EyeTrackerSceneCopy {
   camCameraMacro: string;
   camOverhead: string;
   camOperatorFace: string;
+  camHandsDesk: string;
+  activityLabel: string;
+  activityAuto: string;
+  activityTyping: string;
+  activityMouse: string;
+  activitySpeaking: string;
+  hudShow: string;
+  hudHide: string;
+  statusTyping: string;
+  statusMouse: string;
+  statusSpeaking: string;
+  statusReading: string;
   storyLabel: string;
   storyAuto: string;
   storyCurious: string;
@@ -115,6 +163,10 @@ export interface EyeTrackerSceneCopy {
   fallbackBody: string;
   touchLockHint: string;
   touchExitLabel: string;
+  mobileTouchLockHint?: string;
+  mobileExploreExitLabel?: string;
+  mobileDiscoverTitle?: string;
+  mobileDiscoverSubtitle?: string;
 }
 
 export interface RequestedCameraView {
@@ -130,6 +182,7 @@ interface EyeTrackerSceneProps {
     subtitle: string;
   };
   requestedView?: RequestedCameraView | null;
+  mobileInactivityTimeoutMs?: number;
 }
 
 interface CameraPresetDef {
@@ -157,6 +210,10 @@ const CAMERA_PRESETS: Record<CameraPresetId, CameraPresetDef> = {
   operator_face: {
     pos: new THREE.Vector3(0.14, 0.54, 0.16),
     target: new THREE.Vector3(0.0, 0.45, 0.78),
+  },
+  hands_desk: {
+    pos: new THREE.Vector3(0.32, 0.42, 0.96),
+    target: new THREE.Vector3(0.05, 0.03, 0.44),
   },
 };
 
@@ -191,6 +248,12 @@ const _camGoalPos = new THREE.Vector3().copy(CAMERA_PRESETS.behind_user.pos);
 const _camGoalTarget = new THREE.Vector3().copy(
   CAMERA_PRESETS.behind_user.target
 );
+const _responsivePose: ResponsiveCameraPose = {
+  position: new THREE.Vector3().copy(CAMERA_PRESETS.behind_user.pos),
+  target: new THREE.Vector3().copy(CAMERA_PRESETS.behind_user.target),
+  fov: DESKTOP_FOV_DEG,
+  isResponsiveMobile: false,
+};
 const _dummy = new THREE.Object3D();
 const _upAxis = new THREE.Vector3(0, 1, 0);
 const _reticleLocalQuat = new THREE.Quaternion();
@@ -199,11 +262,14 @@ const _targetBackdropColor = new THREE.Color(BACKDROP_THEMES.dawn.hex);
 const _lockBlueColor = new THREE.Color(0x2b71a8);
 const _lockEmeraldColor = new THREE.Color(0x34d399);
 const _holoWorldPos = new THREE.Vector3();
+const _keyPressMat = new THREE.Matrix4();
+const _keyOffsetMat = new THREE.Matrix4();
 
 export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
   copy,
   loaderCopy,
   requestedView,
+  mobileInactivityTimeoutMs = DEFAULT_MOBILE_INACTIVITY_MS,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
 
@@ -217,6 +283,10 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
     useState<ReticleStyleId>('optical_ring');
   const [interactionMode, setInteractionMode] =
     useState<InteractionMoodMode>('auto');
+  const [activityMode, setActivityMode] = useState<OperatorActivityMode>('auto');
+  const [liveActivity, setLiveActivity] =
+    useState<OperatorActivity>('reading');
+  const [hudVisible, setHudVisible] = useState(true);
   const [leftMonitorMode, setLeftMonitorMode] =
     useState<MonitorContentMode>('website');
   const [centerMonitorMode, setCenterMonitorMode] =
@@ -224,11 +294,22 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
   const [rightMonitorMode, setRightMonitorMode] =
     useState<MonitorContentMode>('code');
   const [isPaused, setIsPaused] = useState(false);
+  const [voiceEnabled, setVoiceEnabled] = useState(false);
   const [showBeams, setShowBeams] = useState(true);
   const [webglUnavailable, setWebglUnavailable] = useState(false);
   const [glbProgress, setGlbProgress] = useState(8);
   const [glbLoaded, setGlbLoaded] = useState(false);
   const [is3dInteractive, setIs3dInteractive] = useState(false);
+  const [mobileExplorationState, setMobileExplorationState] =
+    useState<MobileExplorationState>('LOCKED');
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined'
+      ? isMobileExplorationContext(window.innerWidth)
+      : false
+  );
+  const [discoverHintMounted, setDiscoverHintMounted] = useState(false);
+  const [discoverHintVisible, setDiscoverHintVisible] = useState(false);
+  const discoverHintDismissedRef = useRef(false);
 
   const modeRef = useRef<SceneModeId>(mode);
   const activePresetRef = useRef<CameraPresetId>(activePreset);
@@ -236,6 +317,8 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
   const backdropRef = useRef<BackdropThemeId>(backdrop);
   const reticleStyleRef = useRef<ReticleStyleId>(reticleStyle);
   const interactionModeRef = useRef<InteractionMoodMode>(interactionMode);
+  const activityModeRef = useRef<OperatorActivityMode>(activityMode);
+  const liveActivityRef = useRef<OperatorActivity>(liveActivity);
   const monitorModesRef = useRef<{
     left: MonitorContentMode;
     center: MonitorContentMode;
@@ -247,18 +330,20 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
   });
   const monitorsDirtyRef = useRef<boolean>(true);
   const pausedRef = useRef<boolean>(isPaused);
+  const voiceEnabledRef = useRef<boolean>(voiceEnabled);
+  const speechResetSeqRef = useRef<number>(0);
   const showBeamsRef = useRef<boolean>(showBeams);
   const transitionActiveRef = useRef<boolean>(false);
   const followPresetRef = useRef<boolean>(true);
+  const stageSizeRef = useRef<{ width: number; height: number }>({
+    width: typeof window !== 'undefined' ? window.innerWidth : 1280,
+    height: typeof window !== 'undefined' ? Math.max(window.innerHeight - 116, 260) : 720,
+  });
   const controlsRef = useRef<OrbitControls | null>(null);
   const rendererDomRef = useRef<HTMLCanvasElement | null>(null);
-  const lastTouchTapRef = useRef<{ time: number; x: number; y: number }>({
-    time: 0,
-    x: 0,
-    y: 0,
-  });
-  const touchStartPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
-  const touchGestureMovedRef = useRef<boolean>(false);
+  const mobileExplorationStateRef = useRef<MobileExplorationState>('LOCKED');
+  const mobileStateMachineRef = useRef<MobileExplorationStateMachine | null>(null);
+  const touchDoubleTapRef = useRef(createTouchDoubleTapDetector());
   const lastTouchToggleMsRef = useRef<number>(0);
 
   useEffect(() => {
@@ -287,6 +372,11 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
   }, [interactionMode]);
 
   useEffect(() => {
+    activityModeRef.current = activityMode;
+    monitorsDirtyRef.current = true;
+  }, [activityMode]);
+
+  useEffect(() => {
     monitorModesRef.current = {
       left: leftMonitorMode,
       center: centerMonitorMode,
@@ -300,27 +390,142 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
   }, [isPaused]);
 
   useEffect(() => {
+    voiceEnabledRef.current = voiceEnabled;
+  }, [voiceEnabled]);
+
+  useEffect(() => {
     showBeamsRef.current = showBeams;
   }, [showBeams]);
 
   useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement
+      ) {
+        return;
+      }
+      if (e.key === 'h' || e.key === 'H') {
+        setHudVisible((prev) => !prev);
+      } else if (e.key === 'Escape') {
+        setIs3dInteractive(false);
+        mobileStateMachineRef.current?.requestManualLock();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  useEffect(() => {
+    const machine = createMobileExplorationStateMachine(
+      { inactivityTimeoutMs: mobileInactivityTimeoutMs },
+      {
+        onStateChange(nextState) {
+          mobileExplorationStateRef.current = nextState;
+          setMobileExplorationState(nextState);
+        },
+        onActivateExploration() {
+          transitionActiveRef.current = false;
+        },
+        onStartReturnToLocked() {
+          const { width, height } = stageSizeRef.current;
+          computeBehindUserCameraPose(
+            width,
+            height,
+            0,
+            _responsivePose,
+            DEFAULT_WORKSTATION_DIMENSIONS
+          );
+          _camGoalPos.copy(_responsivePose.position);
+          _camGoalTarget.copy(_responsivePose.target);
+          activePresetRef.current = 'behind_user';
+          setActivePreset('behind_user');
+          followPresetRef.current = true;
+          transitionActiveRef.current = true;
+        },
+      }
+    );
+    mobileStateMachineRef.current = machine;
+    return () => {
+      machine.destroy();
+      mobileStateMachineRef.current = null;
+      mobileExplorationStateRef.current = 'LOCKED';
+    };
+  }, []);
+
+  useEffect(() => {
+    mobileStateMachineRef.current?.setInactivityTimeoutMs(
+      mobileInactivityTimeoutMs
+    );
+  }, [mobileInactivityTimeoutMs]);
+
+  const mobileExploreActive =
+    mobileExplorationState === 'EXPLORING' ||
+    mobileExplorationState === 'IDLE_COUNTDOWN';
+  const controlsInteractive = is3dInteractive || mobileExploreActive;
+
+  useEffect(() => {
     if (controlsRef.current) {
-      controlsRef.current.enabled = is3dInteractive;
+      controlsRef.current.enabled = controlsInteractive;
     }
     if (rendererDomRef.current) {
-      rendererDomRef.current.style.pointerEvents = is3dInteractive
+      rendererDomRef.current.style.pointerEvents = controlsInteractive
         ? 'auto'
         : 'none';
-      rendererDomRef.current.style.touchAction = is3dInteractive
+      rendererDomRef.current.style.touchAction = controlsInteractive
         ? 'none'
         : 'pan-y';
     }
-  }, [is3dInteractive]);
+  }, [controlsInteractive]);
+
+  useEffect(() => {
+    if (!isMobileViewport || !glbLoaded || webglUnavailable) {
+      setDiscoverHintVisible(false);
+      return;
+    }
+
+    if (mobileExplorationState !== 'LOCKED') {
+      discoverHintDismissedRef.current = true;
+      setDiscoverHintVisible(false);
+      const unmountTimer = window.setTimeout(() => {
+        setDiscoverHintMounted(false);
+      }, 520);
+      return () => window.clearTimeout(unmountTimer);
+    }
+
+    if (discoverHintDismissedRef.current) return;
+
+    setDiscoverHintMounted(true);
+    let unmountTimer = 0;
+    const enterRaf = requestAnimationFrame(() => {
+      setDiscoverHintVisible(true);
+    });
+    const hideTimer = window.setTimeout(() => {
+      discoverHintDismissedRef.current = true;
+      setDiscoverHintVisible(false);
+      unmountTimer = window.setTimeout(() => {
+        setDiscoverHintMounted(false);
+      }, 520);
+    }, 5200);
+
+    return () => {
+      cancelAnimationFrame(enterRaf);
+      window.clearTimeout(hideTimer);
+      window.clearTimeout(unmountTimer);
+    };
+  }, [isMobileViewport, glbLoaded, webglUnavailable, mobileExplorationState]);
 
   const triggerPreset = (preset: CameraPresetId) => {
-    const def = CAMERA_PRESETS[preset];
-    _camGoalPos.copy(def.pos);
-    _camGoalTarget.copy(def.target);
+    if (preset === 'behind_user') {
+      const { width, height } = stageSizeRef.current;
+      computeBehindUserCameraPose(width, height, 0, _responsivePose);
+      _camGoalPos.copy(_responsivePose.position);
+      _camGoalTarget.copy(_responsivePose.target);
+    } else {
+      const def = CAMERA_PRESETS[preset];
+      _camGoalPos.copy(def.pos);
+      _camGoalTarget.copy(def.target);
+    }
     transitionActiveRef.current = true;
     followPresetRef.current = true;
     activePresetRef.current = preset;
@@ -338,14 +543,17 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
   const handleResetView = () => {
     setMode('calibration');
     setIsPaused(false);
+    speechResetSeqRef.current += 1;
     setShowBeams(true);
     setFinish('wave');
     setBackdrop('dawn');
     setReticleStyle('optical_ring');
     setInteractionMode('auto');
+    setActivityMode('auto');
     setLeftMonitorMode('website');
     setCenterMonitorMode('web_showcase');
     setRightMonitorMode('code');
+    mobileStateMachineRef.current?.requestManualLock();
     triggerPreset('behind_user');
   };
 
@@ -380,8 +588,9 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
       return;
     }
 
-    const width = Math.max(container.clientWidth, 320);
-    const height = Math.max(container.clientHeight, 320);
+    let viewportW = Math.max(container.clientWidth, 240);
+    let viewportH = Math.max(container.clientHeight, 220);
+    stageSizeRef.current = { width: viewportW, height: viewportH };
 
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -389,7 +598,7 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
     renderer.setPixelRatio(
       isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 1.5)
     );
-    renderer.setSize(width, height);
+    renderer.setSize(viewportW, viewportH);
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFShadowMap;
 
@@ -400,8 +609,20 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
     scene.background = new THREE.Color(bgHex);
     scene.fog = new THREE.FogExp2(bgHex, 0.036);
 
-    const camera = new THREE.PerspectiveCamera(42, width / height, 0.04, 48);
-    camera.position.copy(CAMERA_PRESETS.behind_user.pos);
+    computeBehindUserCameraPose(
+      viewportW,
+      viewportH,
+      0,
+      _responsivePose,
+      DEFAULT_WORKSTATION_DIMENSIONS
+    );
+    const camera = new THREE.PerspectiveCamera(
+      _responsivePose.fov,
+      viewportW / viewportH,
+      0.04,
+      48
+    );
+    camera.position.copy(_responsivePose.position);
 
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
     const envTexture = pmremGenerator.fromScene(
@@ -1176,6 +1397,7 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
     // 60 Sculpted matte keycaps + Wave Blue Escape & Enter keys
     const keycapGeo = new THREE.BoxGeometry(0.0195, 0.007, 0.0195);
     const keycaps = new THREE.InstancedMesh(keycapGeo, dawnCeramicMat, 58);
+    const keycapBaseMatrices: THREE.Matrix4[] = [];
     let keyIdx = 0;
     for (let row = 0; row < 5; row++) {
       const zOff = -0.046 + row * 0.023;
@@ -1192,6 +1414,7 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
         _dummy.rotation.set(0.06, 0, 0);
         _dummy.scale.set(1, 1, 1);
         _dummy.updateMatrix();
+        keycapBaseMatrices.push(_dummy.matrix.clone());
         keycaps.setMatrixAt(keyIdx++, _dummy.matrix);
       }
     }
@@ -1221,6 +1444,18 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
     spacebar.position.set(-0.014, 0.0165, 0.046);
     spacebar.rotation.x = 0.06;
     keyboardGroup.add(spacebar);
+
+    // Precompute world coordinates for every physical keycap (0..55, 58=spacebar, 59=enter)
+    keyboardGroup.updateMatrixWorld(true);
+    const keyWorldPositions: THREE.Vector3[] = [];
+    const _kPos = new THREE.Vector3();
+    for (let i = 0; i < keycapBaseMatrices.length; i++) {
+      _kPos.setFromMatrixPosition(keycapBaseMatrices[i]);
+      keyboardGroup.localToWorld(_kPos);
+      keyWorldPositions[i] = _kPos.clone();
+    }
+    keyWorldPositions[58] = spacebar.getWorldPosition(new THREE.Vector3());
+    keyWorldPositions[59] = enterKey.getWorldPosition(new THREE.Vector3());
 
     // Braided USB-C keyboard cable routing cleanly toward rear
     const kbCableCurve = new THREE.CatmullRomCurve3([
@@ -1912,9 +2147,80 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
     reticlePulseGroup.add(pulseRingOuter, pulseRingMid, pulseRingCore);
 
     // =========================================================================
-    // 3. 2-DOF OPTICAL CAMERA UNIT MOUNTED DIRECTLY ABOVE THE 3 CURVED MONITORS
+    // 3. CURVED 1450R OVERHEAD ALUMINUM RAIL & 2-DOF OPTICAL CAMERA CARRIAGE
     // =========================================================================
-    const CAMERA_MOUNT_Y = MONITOR_TOP_Y + 0.013; // Perched directly atop monitor upper bezel
+    const RAIL_HALF_ANGLE = Math.asin(1.12 / CURVE_R);
+    const RAIL_ARC_ANGLE = RAIL_HALF_ANGLE * 2;
+    const RAIL_CENTER_Y = MONITOR_TOP_Y + 0.0055; // 0.6235 (bottom 0.619, top 0.628)
+
+    const railBeamMesh = new THREE.Mesh(
+      createCurvedArcShellGeometry(
+        CURVE_R - 0.002,
+        CURVE_R + 0.018,
+        RAIL_ARC_ANGLE,
+        0.009,
+        0.001,
+        48
+      ),
+      brushedAlumMat
+    );
+    railBeamMesh.position.set(0, RAIL_CENTER_Y, 0);
+    railBeamMesh.castShadow = !isSoftwareGl;
+    railBeamMesh.receiveShadow = !isSoftwareGl;
+    monitorsGroup.add(railBeamMesh);
+
+    const railBeltMesh = new THREE.Mesh(
+      createCurvedArcShellGeometry(
+        CURVE_R + 0.018,
+        CURVE_R + 0.023,
+        RAIL_ARC_ANGLE - 0.02,
+        0.0055,
+        0.0005,
+        48
+      ),
+      darkAnodizedMat
+    );
+    railBeltMesh.position.set(0, RAIL_CENTER_Y, 0);
+    monitorsGroup.add(railBeltMesh);
+
+    const railGuideMesh = new THREE.Mesh(
+      createCurvedArcShellGeometry(
+        CURVE_R - 0.005,
+        CURVE_R - 0.002,
+        RAIL_ARC_ANGLE - 0.01,
+        0.0042,
+        0.0004,
+        48
+      ),
+      steelRollerMat
+    );
+    railGuideMesh.position.set(0, RAIL_CENTER_Y, 0);
+    monitorsGroup.add(railGuideMesh);
+
+    const railEndStopGeo = new THREE.BoxGeometry(0.018, 0.016, 0.036);
+    [-RAIL_HALF_ANGLE, RAIL_HALF_ANGLE].forEach((stopAngle) => {
+      const stopGroup = new THREE.Group();
+      stopGroup.rotation.y = stopAngle;
+      const stopCap = new THREE.Mesh(railEndStopGeo, waveAccentMat);
+      stopCap.position.set(0, RAIL_CENTER_Y + 0.001, -CURVE_R - 0.009);
+      stopGroup.add(stopCap);
+      monitorsGroup.add(stopGroup);
+    });
+
+    const railPostGeo = new THREE.BoxGeometry(0.044, 0.046, 0.024);
+    const railBracketArmGeo = new THREE.BoxGeometry(0.044, 0.01, 0.032);
+    [-MONITOR_STEP_ANGLE, 0, MONITOR_STEP_ANGLE].forEach((stanchionAngle) => {
+      const stanchionGroup = new THREE.Group();
+      stanchionGroup.rotation.y = stanchionAngle;
+      const post = new THREE.Mesh(railPostGeo, darkAnodizedMat);
+      post.position.set(0, MONITOR_TOP_Y - 0.015, -CURVE_R - 0.028);
+      const tieArm = new THREE.Mesh(railBracketArmGeo, darkAnodizedMat);
+      tieArm.position.set(0, RAIL_CENTER_Y - 0.004, -CURVE_R - 0.022);
+      stanchionGroup.add(post, tieArm);
+      monitorsGroup.add(stanchionGroup);
+    });
+
+    const CAMERA_MOUNT_Y = MONITOR_TOP_Y + 0.021; // Seated flush atop curved aluminum rail (y = 0.628)
     const cameraRigGroup = new THREE.Group();
     cameraRigGroup.position.set(
       0,
@@ -1932,19 +2238,26 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
       polygonOffsetUnits: -1,
     });
 
-    // Sleek anodized monitor-top saddle clip seating the camera flush on the monitor rim
+    // Sleek anodized linear-bearing saddle wrapping the curved overhead rail
     const mountSaddle = new THREE.Mesh(
       new THREE.BoxGeometry(0.118, 0.008, 0.042),
       darkAnodizedMat
     );
-    mountSaddle.position.set(0, -0.009, -0.013);
+    mountSaddle.position.set(0, -0.007, -0.014);
     cameraRigGroup.add(mountSaddle);
 
-    const mountRearLip = new THREE.Mesh(
-      new THREE.BoxGeometry(0.112, 0.022, 0.006),
+    const mountFrontLip = new THREE.Mesh(
+      new THREE.BoxGeometry(0.112, 0.014, 0.005),
       darkAnodizedMat
     );
-    mountRearLip.position.set(0, -0.016, -0.034);
+    mountFrontLip.position.set(0, -0.014, 0.003);
+    cameraRigGroup.add(mountFrontLip);
+
+    const mountRearLip = new THREE.Mesh(
+      new THREE.BoxGeometry(0.112, 0.018, 0.006),
+      darkAnodizedMat
+    );
+    mountRearLip.position.set(0, -0.015, -0.034);
     cameraRigGroup.add(mountRearLip);
 
     // Compact rounded beveled base pod holding the 2-DOF gimbal turret
@@ -2177,7 +2490,7 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
       depthWrite: false,
     });
     const holoBanner = new THREE.Mesh(
-      new THREE.PlaneGeometry(0.52, 0.138),
+      new THREE.PlaneGeometry(0.52, 0.141),
       holoMat
     );
     holoBanner.position.set(0, 0.225, 0.02);
@@ -2249,6 +2562,34 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
     const sightBeam = new THREE.Line(sightBeamGeo, sightBeamMat);
     scene.add(sightBeam);
 
+    // Exact workstation bounds derived from live monitor, rail, camera & operator dimensions
+    const workstationDims = {
+      curveRadius: CURVE_R,
+      arcCenterZ: ARC_CENTER_Z,
+      monitorStepAngle: MONITOR_STEP_ANGLE,
+      chassisArcAngle: CHASSIS_ARC_ANGLE,
+      monitorCenterY: MONITOR_CENTER_Y,
+      monitorHeight: MONITOR_H,
+      bezelTop: BEZEL_TOP,
+      bezelBot: BEZEL_BOT,
+      cameraMountY: CAMERA_MOUNT_Y,
+      railHalfX: 1.14,
+    };
+    const workstationFitPoints = buildWorkstationFitPoints(workstationDims);
+    computeBehindUserCameraPose(
+      viewportW,
+      viewportH,
+      0,
+      _responsivePose,
+      workstationDims,
+      workstationFitPoints
+    );
+    camera.fov = _responsivePose.fov;
+    camera.position.copy(_responsivePose.position);
+    camera.updateProjectionMatrix();
+    _camGoalPos.copy(_responsivePose.position);
+    _camGoalTarget.copy(_responsivePose.target);
+
     // OrbitControls (locked by default so page scrolls cleanly; double-click toggles 3D orbit/zoom)
     const controls = new OrbitControls(camera, renderer.domElement);
     controlsRef.current = controls;
@@ -2257,7 +2598,7 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
     renderer.domElement.style.pointerEvents = 'none';
     renderer.domElement.style.touchAction = 'pan-y';
 
-    controls.target.copy(CAMERA_PRESETS.behind_user.target);
+    controls.target.copy(_responsivePose.target);
     controls.enableDamping = !isSoftwareGl;
     controls.dampingFactor = 0.06;
     controls.enablePan = true;
@@ -2266,16 +2607,53 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
     controls.minPolarAngle = 0.18;
     controls.maxPolarAngle = Math.PI * 0.49;
 
-    controls.addEventListener('start', () => {
+    const activeControlPointers = new Set<number>();
+    let controlsDragging = false;
+
+    const handleControlsStart = () => {
       transitionActiveRef.current = false;
       followPresetRef.current = false;
-    });
+      controlsDragging = true;
+      const mState = mobileExplorationStateRef.current;
+      if (mState === 'EXPLORING' || mState === 'IDLE_COUNTDOWN') {
+        mobileStateMachineRef.current?.beginGesture();
+      }
+    };
+
+    const handleControlsChange = () => {
+      if (!controlsDragging && activeControlPointers.size === 0) return;
+      const mState = mobileExplorationStateRef.current;
+      if (mState === 'EXPLORING' || mState === 'IDLE_COUNTDOWN') {
+        mobileStateMachineRef.current?.recordMeaningfulInteraction();
+      }
+    };
+
+    const handleControlsEnd = () => {
+      controlsDragging = false;
+      if (activeControlPointers.size === 0) {
+        const mState = mobileExplorationStateRef.current;
+        if (mState === 'EXPLORING' || mState === 'IDLE_COUNTDOWN') {
+          mobileStateMachineRef.current?.endGesture();
+        }
+      }
+    };
+
+    controls.addEventListener('start', handleControlsStart);
+    controls.addEventListener('change', handleControlsChange);
+    controls.addEventListener('end', handleControlsEnd);
 
     if (!isSoftwareGl) {
       renderer.compile(scene, camera);
     }
 
     const pointerNdc = { x: 0, y: 0, active: false, lastMoveMs: 0 };
+    const handlePointerDown = (e: PointerEvent) => {
+      const mState = mobileExplorationStateRef.current;
+      if (mState === 'EXPLORING' || mState === 'IDLE_COUNTDOWN') {
+        activeControlPointers.add(e.pointerId);
+        mobileStateMachineRef.current?.beginGesture();
+      }
+    };
     const handlePointerMove = (e: PointerEvent) => {
       const rect = renderer.domElement.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
@@ -2283,12 +2661,66 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
       pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
       pointerNdc.active = true;
       pointerNdc.lastMoveMs = performance.now();
+
+      if (activeControlPointers.has(e.pointerId)) {
+        const mState = mobileExplorationStateRef.current;
+        if (mState === 'EXPLORING' || mState === 'IDLE_COUNTDOWN') {
+          mobileStateMachineRef.current?.recordMeaningfulInteraction();
+        }
+      }
+    };
+    const handlePointerUp = (e: PointerEvent) => {
+      const removed = activeControlPointers.delete(e.pointerId);
+      if (removed && activeControlPointers.size === 0 && !controlsDragging) {
+        const mState = mobileExplorationStateRef.current;
+        if (mState === 'EXPLORING' || mState === 'IDLE_COUNTDOWN') {
+          mobileStateMachineRef.current?.endGesture();
+        }
+      }
+    };
+    const handlePointerCancel = (e: PointerEvent) => {
+      activeControlPointers.delete(e.pointerId);
+      controlsDragging = false;
+      if (activeControlPointers.size === 0) {
+        mobileStateMachineRef.current?.handleInterruptedGesture();
+      }
+    };
+    const handleTouchCancelDom = () => {
+      activeControlPointers.clear();
+      controlsDragging = false;
+      mobileStateMachineRef.current?.handleInterruptedGesture();
+    };
+    const handleWheel = () => {
+      const mState = mobileExplorationStateRef.current;
+      if (mState === 'EXPLORING' || mState === 'IDLE_COUNTDOWN') {
+        mobileStateMachineRef.current?.recordMeaningfulInteraction();
+      }
+    };
+    const handleWindowBlurOrHide = () => {
+      if (document.visibilityState === 'hidden' || !document.hasFocus()) {
+        activeControlPointers.clear();
+        controlsDragging = false;
+        touchDoubleTapRef.current.reset();
+        mobileStateMachineRef.current?.handleInterruptedGesture();
+      }
     };
     const handlePointerLeave = () => {
       pointerNdc.active = false;
     };
+
+    renderer.domElement.addEventListener('pointerdown', handlePointerDown);
     renderer.domElement.addEventListener('pointermove', handlePointerMove);
+    renderer.domElement.addEventListener('pointerup', handlePointerUp);
+    renderer.domElement.addEventListener('pointercancel', handlePointerCancel);
+    renderer.domElement.addEventListener(
+      'lostpointercapture',
+      handlePointerCancel
+    );
+    renderer.domElement.addEventListener('touchcancel', handleTouchCancelDom);
+    renderer.domElement.addEventListener('wheel', handleWheel, { passive: true });
     renderer.domElement.addEventListener('pointerleave', handlePointerLeave);
+    window.addEventListener('blur', handleWindowBlurOrHide);
+    document.addEventListener('visibilitychange', handleWindowBlurOrHide);
 
     const handleContextLost = (e: Event) => {
       e.preventDefault();
@@ -2297,11 +2729,34 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
 
     const resizeObserver = new ResizeObserver(() => {
       if (!container) return;
-      const w = Math.max(container.clientWidth, 320);
-      const h = Math.max(container.clientHeight, 320);
-      camera.aspect = w / h;
+      viewportW = Math.max(container.clientWidth, 240);
+      viewportH = Math.max(container.clientHeight, 220);
+      stageSizeRef.current = { width: viewportW, height: viewportH };
+      const mobileCtx = isMobileExplorationContext(viewportW);
+      setIsMobileViewport(mobileCtx);
+      if (!mobileCtx && mobileExplorationStateRef.current !== 'LOCKED') {
+        mobileStateMachineRef.current?.requestManualLock(true);
+      }
+      camera.aspect = viewportW / viewportH;
+
+      if (activePresetRef.current === 'behind_user' && followPresetRef.current) {
+        computeBehindUserCameraPose(
+          viewportW,
+          viewportH,
+          _gazeTargetWorld.x,
+          _responsivePose,
+          workstationDims,
+          workstationFitPoints
+        );
+        camera.fov = _responsivePose.fov;
+        _camGoalPos.copy(_responsivePose.position);
+        _camGoalTarget.copy(_responsivePose.target);
+        camera.position.copy(_responsivePose.position);
+        controls.target.copy(_responsivePose.target);
+      }
+
       camera.updateProjectionMatrix();
-      renderer.setSize(w, h);
+      renderer.setSize(viewportW, viewportH);
     });
     resizeObserver.observe(container);
 
@@ -2322,6 +2777,97 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
     let monitorDrawTurn = 0;
     let lookCameraBlend = 0;
     let lastHoloDrawTime = -1;
+    let lastHoloTurnKey = '';
+    let lastHoloWordIdx = -2;
+    let lastHoloSentenceIdx = -2;
+    let lastHoloPlaybackState: SpeechPlaybackState | '' = '';
+
+    // Unified Speech Timeline Clock & Optional Browser Speech Synthesis Bridge
+    const speechController = createSpeechPlaybackController();
+    let activeTurnKey = '';
+    let lastPausedState = pausedRef.current;
+    let lastVoiceEnabledState = voiceEnabledRef.current;
+    let lastHandledResetSeq = speechResetSeqRef.current;
+    let activeTtsSerial = 0;
+
+    const cancelSpeechAudio = () => {
+      activeTtsSerial += 1;
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // Ignore SpeechSynthesis unavailability in headless browsers
+        }
+      }
+    };
+
+    const startSpeechAudio = (
+      line: string,
+      speaker: 'camera' | 'operator'
+    ) => {
+      if (
+        !voiceEnabledRef.current ||
+        pausedRef.current ||
+        !line.trim() ||
+        typeof window === 'undefined' ||
+        !('speechSynthesis' in window) ||
+        typeof SpeechSynthesisUtterance === 'undefined'
+      ) {
+        return;
+      }
+      cancelSpeechAudio();
+      const serial = activeTtsSerial;
+      try {
+        const utterance = new SpeechSynthesisUtterance(line);
+        utterance.lang = 'en-US';
+        utterance.rate = 1.0;
+        utterance.pitch = speaker === 'camera' ? 1.06 : 0.98;
+        utterance.onstart = () => {
+          if (disposed || serial !== activeTtsSerial) return;
+          speechController.reportAudioStarted();
+        };
+        utterance.onboundary = (event: SpeechSynthesisEvent) => {
+          if (disposed || serial !== activeTtsSerial) return;
+          if (event.name && event.name !== 'word') return;
+          const elapsedAudioSec =
+            typeof event.elapsedTime === 'number' && event.elapsedTime > 0
+              ? event.elapsedTime / 1000
+              : undefined;
+          speechController.reportAudioBoundary(event.charIndex, elapsedAudioSec);
+        };
+        utterance.onend = () => {
+          if (disposed || serial !== activeTtsSerial) return;
+          speechController.reportAudioEnded();
+        };
+        utterance.onerror = () => {
+          if (disposed || serial !== activeTtsSerial) return;
+          speechController.reportAudioEnded();
+        };
+        window.speechSynthesis.speak(utterance);
+      } catch {
+        // Continue cleanly on deterministic timeline clock
+      }
+    };
+
+    // Physical Keycap, Mouse, Scroll Wheel & Virtual Screen Cursor Sync State
+    const spacebarBaseY = spacebar.position.y;
+    const enterBaseY = enterKey.position.y;
+    let lastPressedKeyIdx = -1;
+    let curMouseOffX = 0;
+    let curMouseOffZ = 0;
+    let mouseScrollAngle = 0;
+    let virtualScrollOffset = 0;
+    let virtualClickPulse = 0;
+    let wasMouseClicking = false;
+    const virtualCursorState: VirtualCursorState = {
+      visible: false,
+      screen: 'center',
+      u: 0.5,
+      v: 0.5,
+      clicking: false,
+      clickPulse: 0,
+      scrollOffset: 0,
+    };
 
     const getConversationBeat = (
       tSec: number,
@@ -2629,6 +3175,129 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
 
       const convBeat = getConversationBeat(elapsed, interactionModeRef.current);
 
+      // Resolve current Human Workstation Activity (auto / typing / mouse / speaking)
+      const actOverride = activityModeRef.current;
+      let resolvedActivity: OperatorActivity = 'reading';
+      if (actOverride === 'typing') {
+        resolvedActivity = 'typing';
+      } else if (actOverride === 'mouse') {
+        resolvedActivity = 'mouse';
+      } else if (actOverride === 'speaking') {
+        resolvedActivity = 'speaking';
+      } else {
+        if (convBeat.speaker === 'operator') {
+          resolvedActivity = 'speaking';
+        } else if (convBeat.speaker === 'camera') {
+          resolvedActivity = 'reading';
+        } else {
+          // Research cycle: alternate between mouse browsing/scrolling and typing notes/code
+          const subCycle = elapsed % 25.8;
+          if (subCycle >= 8.8 && subCycle < 13.4) {
+            resolvedActivity = 'typing';
+          } else if (subCycle < 8.8) {
+            resolvedActivity = 'mouse';
+          } else {
+            resolvedActivity = 'reading';
+          }
+        }
+      }
+
+      if (resolvedActivity !== liveActivityRef.current) {
+        liveActivityRef.current = resolvedActivity;
+        setLiveActivity(resolvedActivity);
+      }
+
+      const opSpeechTurn =
+        convBeat.speaker === 'operator' || actOverride === 'speaking';
+      const camSpeechTurn =
+        convBeat.speaker === 'camera' && actOverride !== 'speaking';
+      const isSpeechTurn = opSpeechTurn || camSpeechTurn;
+      const activeSpeechLine = opSpeechTurn
+        ? convBeat.operatorLine
+        : convBeat.cameraLine;
+      const turnSpeakerKey = opSpeechTurn
+        ? 'op'
+        : camSpeechTurn
+          ? 'cam'
+          : 'read';
+      const speechTurnKey = `${turnSpeakerKey}:${activeSpeechLine}`;
+
+      if (speechResetSeqRef.current !== lastHandledResetSeq) {
+        lastHandledResetSeq = speechResetSeqRef.current;
+        cancelSpeechAudio();
+        speechController.reset();
+        if (isSpeechTurn && voiceEnabledRef.current && !pausedRef.current) {
+          startSpeechAudio(
+            activeSpeechLine,
+            opSpeechTurn ? 'operator' : 'camera'
+          );
+        }
+      }
+
+      if (speechTurnKey !== activeTurnKey) {
+        activeTurnKey = speechTurnKey;
+        cancelSpeechAudio();
+        if (isSpeechTurn) {
+          speechController.loadUtterance(
+            speechTurnKey,
+            activeSpeechLine,
+            opSpeechTurn && actOverride === 'speaking'
+          );
+          if (voiceEnabledRef.current && !pausedRef.current) {
+            startSpeechAudio(
+              activeSpeechLine,
+              opSpeechTurn ? 'operator' : 'camera'
+            );
+          }
+        } else {
+          speechController.interrupt();
+        }
+      }
+
+      if (pausedRef.current !== lastPausedState) {
+        lastPausedState = pausedRef.current;
+        speechController.setPaused(pausedRef.current);
+        if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+          try {
+            if (pausedRef.current) window.speechSynthesis.pause();
+            else if (voiceEnabledRef.current) window.speechSynthesis.resume();
+          } catch {
+            // Ignore SpeechSynthesis pause errors
+          }
+        }
+      }
+
+      if (voiceEnabledRef.current !== lastVoiceEnabledState) {
+        lastVoiceEnabledState = voiceEnabledRef.current;
+        if (voiceEnabledRef.current) {
+          if (isSpeechTurn) {
+            speechController.reset();
+            if (!pausedRef.current) {
+              startSpeechAudio(
+                activeSpeechLine,
+                opSpeechTurn ? 'operator' : 'camera'
+              );
+            }
+          }
+        } else {
+          cancelSpeechAudio();
+        }
+      }
+
+      // Single unified clock step driving audio sync, facial visemes, and progressive text
+      const speechFrame = speechController.step(
+        pausedRef.current ? 0 : delta,
+        isSpeechTurn
+      );
+      const opIsSpeaking =
+        opSpeechTurn &&
+        !pausedRef.current &&
+        speechFrame.playbackState === 'playing';
+      const camSpeaking =
+        camSpeechTurn &&
+        !pausedRef.current &&
+        speechFrame.playbackState === 'playing';
+
       if (!pausedRef.current) {
         let targetU = 0;
         let targetV = 0;
@@ -2646,14 +3315,16 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
           modeRef.current === 'calibration' &&
           !convBeat.lookAtCamera
         ) {
-          // Reading scan across the website cards on the Left monitor + Center Q&A panel
+          // Reading/working gaze across Wikipedia (left), Nature Photo (center), and VS Code (right)
+          const focusU =
+            actOverride === 'typing'
+              ? 0.66
+              : actOverride === 'mouse'
+                ? Math.sin(elapsed * 0.42) * 0.68
+                : convBeat.readingU;
           const readingScanU = Math.sin(elapsed * 1.45) * 0.14;
-          const readingScanV = Math.cos(elapsed * 0.92) * 0.04;
-          targetU = THREE.MathUtils.clamp(
-            convBeat.readingU + readingScanU,
-            -0.9,
-            0.85
-          );
+          const readingScanV = Math.cos(elapsed * 0.92) * 0.05;
+          targetU = THREE.MathUtils.clamp(focusU + readingScanU, -0.9, 0.88);
           targetV = THREE.MathUtils.clamp(
             convBeat.readingV + readingScanV,
             -0.7,
@@ -2664,7 +3335,6 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
           if (elapsed >= nextSaccadeAt) {
             pickNextNaturalFixation(modeRef.current !== 'exploded');
           }
-          // Subtle human ocular micro-drift & natural reading scan while fixated
           const microDriftU =
             Math.sin(elapsed * 2.1) * 0.024 +
             Math.cos(elapsed * 4.7) * 0.008;
@@ -2680,6 +3350,83 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
         gazeU = THREE.MathUtils.damp(gazeU, targetU, gazeResponsiveness, delta);
         gazeV = THREE.MathUtils.damp(gazeV, targetV, gazeResponsiveness, delta);
       }
+
+      // Compute Physical Mouse Motion, Scroll Wheel, Clicking & Virtual Monitor Cursor Sync
+      const mouseActive =
+        (resolvedActivity === 'mouse' || resolvedActivity === 'reading') &&
+        !pausedRef.current;
+      const clickCycle = elapsed % 2.6;
+      const isMouseClicking = mouseActive && clickCycle > 1.75 && clickCycle < 1.94;
+      const isMouseScrolling =
+        mouseActive && Math.sin(elapsed * 0.95) > 0.38;
+
+      if (!pausedRef.current) {
+        let tgtMx = 0;
+        let tgtMz = 0;
+        if (useCursorTarget) {
+          tgtMx = THREE.MathUtils.clamp(pointerNdc.x * 0.052, -0.055, 0.055);
+          tgtMz = THREE.MathUtils.clamp(-pointerNdc.y * 0.034, -0.038, 0.038);
+        } else if (mouseActive) {
+          tgtMx = THREE.MathUtils.clamp(gazeU * 0.054, -0.055, 0.055);
+          tgtMz = THREE.MathUtils.clamp(-gazeV * 0.036, -0.038, 0.038);
+        }
+        curMouseOffX = THREE.MathUtils.damp(curMouseOffX, tgtMx, 7.5, delta);
+        curMouseOffZ = THREE.MathUtils.damp(curMouseOffZ, tgtMz, 7.5, delta);
+
+        if (isMouseScrolling) {
+          mouseScrollAngle -= delta * 7.5;
+          virtualScrollOffset += delta * 1.35;
+        }
+      }
+
+      if (isMouseClicking && !wasMouseClicking) {
+        virtualClickPulse = 1.0;
+      }
+      wasMouseClicking = isMouseClicking;
+      virtualClickPulse *= Math.exp(-4.8 * delta);
+
+      // Update physical 3D Mouse chassis & scroll wheel on desk pad
+      mouseGroup.position.set(0.28 + curMouseOffX, 0.003, 0.43 + curMouseOffZ);
+      mouseWheel.rotation.x = mouseScrollAngle;
+      mouseShell.rotation.x = isMouseClicking ? 0.025 : 0;
+
+      // Project physical mouse pad position -> 3-screen Virtual OS Cursor coordinates
+      const vcGlobalU = THREE.MathUtils.clamp(curMouseOffX / 0.055, -0.96, 0.96);
+      const vcGlobalV = THREE.MathUtils.clamp(-curMouseOffZ / 0.038, -0.82, 0.82);
+      if (vcGlobalU < -0.333) {
+        virtualCursorState.screen = 'left';
+        virtualCursorState.u = THREE.MathUtils.clamp(
+          (vcGlobalU + 1.0) / 0.667,
+          0.06,
+          0.94
+        );
+      } else if (vcGlobalU <= 0.333) {
+        virtualCursorState.screen = 'center';
+        virtualCursorState.u = THREE.MathUtils.clamp(
+          (vcGlobalU + 0.333) / 0.666,
+          0.06,
+          0.94
+        );
+      } else {
+        virtualCursorState.screen = 'right';
+        virtualCursorState.u = THREE.MathUtils.clamp(
+          (vcGlobalU - 0.333) / 0.667,
+          0.06,
+          0.94
+        );
+      }
+      virtualCursorState.v = THREE.MathUtils.clamp(
+        0.5 + vcGlobalV * 0.45,
+        0.08,
+        0.92
+      );
+      virtualCursorState.visible =
+        mouseActive ||
+        resolvedActivity === 'typing' ||
+        modeRef.current === 'cursor';
+      virtualCursorState.clicking = isMouseClicking;
+      virtualCursorState.clickPulse = virtualClickPulse;
+      virtualCursorState.scrollOffset = virtualScrollOffset;
 
       // Map (gazeU, gazeV) onto the exact Active Monitor and exact World Hit Point
       let activeScreen: 'left' | 'center' | 'right' = 'center';
@@ -2751,21 +3498,24 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
           resolveMonitorMode(modes.left, elapsed, 0),
           gazeU,
           gazeV,
-          convBeat
+          convBeat,
+          virtualCursorState
         );
         centerMonitorDrawer.draw(
           elapsed,
           resolveMonitorMode(modes.center, elapsed, 2.5),
           gazeU,
           gazeV,
-          convBeat
+          convBeat,
+          virtualCursorState
         );
         rightMonitorDrawer.draw(
           elapsed,
           resolveMonitorMode(modes.right, elapsed, 5.0),
           gazeU,
           gazeV,
-          convBeat
+          convBeat,
+          virtualCursorState
         );
         lastMonitorStepTime = clock.elapsedTime;
       } else if (
@@ -2780,7 +3530,8 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
             resolveMonitorMode(modes.left, elapsed, 0),
             gazeU,
             gazeV,
-            convBeat
+            convBeat,
+            virtualCursorState
           );
         } else if (monitorDrawTurn === 1) {
           centerMonitorDrawer.draw(
@@ -2788,7 +3539,8 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
             resolveMonitorMode(modes.center, elapsed, 2.5),
             gazeU,
             gazeV,
-            convBeat
+            convBeat,
+            virtualCursorState
           );
         } else {
           rightMonitorDrawer.draw(
@@ -2796,7 +3548,8 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
             resolveMonitorMode(modes.right, elapsed, 5.0),
             gazeU,
             gazeV,
-            convBeat
+            convBeat,
+            virtualCursorState
           );
         }
         monitorDrawTurn = (monitorDrawTurn + 1) % 3;
@@ -2805,9 +3558,11 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
       // Compute camera lens world position unconditionally so operator can make eye contact
       lensDome.getWorldPosition(_lensWorld);
       const shouldLookAtCamera =
-        convBeat.lookAtCamera &&
+        (convBeat.lookAtCamera || actOverride === 'speaking') &&
         !useCursorTarget &&
-        modeRef.current === 'calibration';
+        modeRef.current === 'calibration' &&
+        actOverride !== 'typing' &&
+        actOverride !== 'mouse';
       lookCameraBlend = THREE.MathUtils.damp(
         lookCameraBlend,
         shouldLookAtCamera ? 1 : 0,
@@ -2820,13 +3575,75 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
         lookCameraBlend
       );
 
-      // 2. Seated Operator looks at monitor text OR makes eye contact with camera + expresses moods/lip-sync!
+      // 2. Seated Operator: Gaze, Eye Contact, Phoneme/Viseme Lip-Sync, 10-Finger Typing & Mouse Operation
+      const prevKs = operator.getActiveKeystroke();
       operator.updateGazeAndBlink(_operatorGazeWorld, elapsed, delta, {
         mood: convBeat.mood as OperatorMood,
-        isSpeaking: convBeat.speaker === 'operator' && !pausedRef.current,
-        speechIntensity: 0.68,
+        isSpeaking: opIsSpeaking,
+        speechIntensity: 0.85,
         headTiltRoll: convBeat.headTiltRoll,
+        activity: resolvedActivity,
+        spokenText: activeSpeechLine,
+        speechTimeSec: speechFrame.currentTimeSec,
+        speechFrame: opSpeechTurn ? speechFrame : undefined,
+        mouseOffsetX: curMouseOffX,
+        mouseOffsetZ: curMouseOffZ,
+        mouseClicking: isMouseClicking,
+        mouseScrolling: isMouseScrolling,
+        activeKeyWorldPos: keyWorldPositions[prevKs.keyIndex],
       });
+
+      // Physical 3D Keycap Depression synced frame-for-frame with operator's active finger strike
+      const ks = operator.getActiveKeystroke();
+      const targetKeyIdx = ks.active && !pausedRef.current ? ks.keyIndex : -1;
+      if (lastPressedKeyIdx >= 0 && lastPressedKeyIdx !== targetKeyIdx) {
+        if (lastPressedKeyIdx < keycapBaseMatrices.length) {
+          keycaps.setMatrixAt(
+            lastPressedKeyIdx,
+            keycapBaseMatrices[lastPressedKeyIdx]
+          );
+          keycaps.instanceMatrix.needsUpdate = true;
+        }
+        lastPressedKeyIdx = -1;
+      }
+      if (ks.active && !pausedRef.current) {
+        const drop = ks.pressDepth * 0.0028;
+        if (ks.keyIndex === 58) {
+          spacebar.position.y = spacebarBaseY - drop;
+          enterKey.position.y = enterBaseY;
+        } else if (ks.keyIndex === 59) {
+          enterKey.position.y = enterBaseY - drop;
+          spacebar.position.y = spacebarBaseY;
+        } else if (
+          ks.keyIndex >= 0 &&
+          ks.keyIndex < keycapBaseMatrices.length
+        ) {
+          spacebar.position.y = spacebarBaseY;
+          enterKey.position.y = enterBaseY;
+          _keyOffsetMat.makeTranslation(0, -drop, 0);
+          _keyPressMat.multiplyMatrices(
+            _keyOffsetMat,
+            keycapBaseMatrices[ks.keyIndex]
+          );
+          keycaps.setMatrixAt(ks.keyIndex, _keyPressMat);
+          keycaps.instanceMatrix.needsUpdate = true;
+          lastPressedKeyIdx = ks.keyIndex;
+        }
+      } else {
+        spacebar.position.y = THREE.MathUtils.damp(
+          spacebar.position.y,
+          spacebarBaseY,
+          24,
+          delta
+        );
+        enterKey.position.y = THREE.MathUtils.damp(
+          enterKey.position.y,
+          enterBaseY,
+          24,
+          delta
+        );
+      }
+
       operator.getEyeWorldPositions(
         _leftPupilWorld,
         _rightPupilWorld,
@@ -2860,10 +3677,9 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
         (gimbalYawGroup.position.y + cameraPitchGroup.position.y);
       const dz = _localCamTarget.z - gimbalYawGroup.position.z;
 
-      const cameraSpeakingNod =
-        convBeat.speaker === 'camera' && !pausedRef.current
-          ? Math.sin(elapsed * 5.4) * 0.045
-          : 0;
+      const cameraSpeakingNod = camSpeaking
+        ? Math.sin(elapsed * 5.4) * 0.045
+        : 0;
       const targetYaw = Math.atan2(dx, dz);
       const horizDist = Math.max(Math.hypot(dx, dz), 0.001);
       const targetPitch = -Math.atan2(dy, horizDist) + cameraSpeakingNod;
@@ -2882,8 +3698,7 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
       );
 
       // IR Ring brightness + LED Equalizer Bars + Acoustic Voice Rings when camera or character talks
-      const camSpeaking = convBeat.speaker === 'camera' && !pausedRef.current;
-      const opSpeaking = convBeat.speaker === 'operator' && !pausedRef.current;
+      const opSpeaking = opIsSpeaking;
       const targetIrIntensity = camSpeaking
         ? 1.65 + Math.sin(elapsed * 8.5) * 0.4
         : lookCameraBlend > 0.5
@@ -2944,18 +3759,34 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
         }
       }
 
-      // Update floating 3D Hologram Speech Banner above the camera & face horizontal angle toward viewer
-      if (clock.elapsedTime - lastHoloDrawTime >= (isSoftwareGl ? 0.16 : 0.05)) {
+      // Update floating 3D Hologram Speech Banner above the camera from unified speech clock
+      const holoChanged =
+        speechTurnKey !== lastHoloTurnKey ||
+        speechFrame.activeWordIndex !== lastHoloWordIdx ||
+        speechFrame.activeSentenceIndex !== lastHoloSentenceIdx ||
+        speechFrame.playbackState !== lastHoloPlaybackState;
+      if (
+        holoChanged ||
+        clock.elapsedTime - lastHoloDrawTime >= (isSoftwareGl ? 0.16 : 0.05)
+      ) {
         lastHoloDrawTime = clock.elapsedTime;
-        const activeLine =
-          convBeat.speaker === 'camera'
-            ? convBeat.cameraLine
-            : convBeat.operatorLine;
+        lastHoloTurnKey = speechTurnKey;
+        lastHoloWordIdx = speechFrame.activeWordIndex;
+        lastHoloSentenceIdx = speechFrame.activeSentenceIndex;
+        lastHoloPlaybackState = speechFrame.playbackState;
+
+        const holoSpeaker = opSpeechTurn
+          ? 'operator'
+          : camSpeechTurn
+            ? 'camera'
+            : 'reading';
         holoDrawer.draw(
           elapsed,
-          convBeat.speaker,
-          activeLine,
-          convBeat.mood
+          holoSpeaker,
+          activeSpeechLine,
+          convBeat.mood,
+          speechFrame.activeWordIndex,
+          isSpeechTurn ? speechFrame : undefined
         );
       }
       holoBanner.getWorldPosition(_holoWorldPos);
@@ -3008,35 +3839,33 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
       }
 
       // Dynamic Camera Viewpoint Rig & Preset Choreography (yields immediately on OrbitControls drag)
+      let targetFov = DESKTOP_FOV_DEG;
       if (followPresetRef.current) {
         const preset = activePresetRef.current;
         if (preset === 'behind_user') {
-          // Gentle panoramic sweep behind operator's head pivoting toward active gaze & camera
-          const shoulderOffset = 0.48 - _gazeTargetWorld.x * 0.2;
-          _camGoalPos.set(shoulderOffset, 0.9, 1.56);
-          _camGoalTarget.set(
-            _gazeTargetWorld.x * 0.26,
-            0.44,
-            -0.16
+          computeBehindUserCameraPose(
+            viewportW,
+            viewportH,
+            _gazeTargetWorld.x,
+            _responsivePose,
+            workstationDims,
+            workstationFitPoints
           );
+          _camGoalPos.copy(_responsivePose.position);
+          _camGoalTarget.copy(_responsivePose.target);
+          targetFov = _responsivePose.fov;
           camera.position.lerp(_camGoalPos, 1 - Math.exp(-3.6 * delta));
           controls.target.lerp(_camGoalTarget, 1 - Math.exp(-4.2 * delta));
         } else if (preset === 'camera_chase') {
-          // Angle 2: Moves left & right BEHIND the camera mounted above the curved monitors
           _camGoalPos.set(
             carriageX + Math.sin(rigArcAngle) * 0.28,
             CAMERA_MOUNT_Y + 0.25,
             rigArcZ - Math.cos(rigArcAngle) * 0.28
           );
-          _camGoalTarget.set(
-            _eyeCenterWorld.x * 0.65,
-            0.45,
-            0.78
-          );
+          _camGoalTarget.set(_eyeCenterWorld.x * 0.65, 0.45, 0.78);
           camera.position.lerp(_camGoalPos, 1 - Math.exp(-5.4 * delta));
           controls.target.lerp(_camGoalTarget, 1 - Math.exp(-5.4 * delta));
         } else if (preset === 'camera_closeup') {
-          // Angle 3: Tight macro close-up riding smoothly beside the 2-DOF camera above the monitors
           _camGoalPos.set(
             carriageX + 0.22,
             CAMERA_MOUNT_Y + 0.15,
@@ -3046,11 +3875,19 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
           camera.position.lerp(_camGoalPos, 1 - Math.exp(-5.8 * delta));
           controls.target.lerp(_camGoalTarget, 1 - Math.exp(-5.8 * delta));
         } else if (preset === 'operator_face') {
-          // Angle 5: Clear close-up portrait of the operator's face, smile/sad/curious expressions & lip-sync
           _camGoalPos.set(0.14 + _eyeCenterWorld.x * 0.35, 0.54, 0.16);
-          _camGoalTarget.set(_eyeCenterWorld.x, _eyeCenterWorld.y - 0.02, _eyeCenterWorld.z);
+          _camGoalTarget.set(
+            _eyeCenterWorld.x,
+            _eyeCenterWorld.y - 0.02,
+            _eyeCenterWorld.z
+          );
           camera.position.lerp(_camGoalPos, 1 - Math.exp(-5.2 * delta));
           controls.target.lerp(_camGoalTarget, 1 - Math.exp(-5.2 * delta));
+        } else if (preset === 'hands_desk') {
+          _camGoalPos.copy(CAMERA_PRESETS.hands_desk.pos);
+          _camGoalTarget.copy(CAMERA_PRESETS.hands_desk.target);
+          camera.position.lerp(_camGoalPos, 1 - Math.exp(-5.4 * delta));
+          controls.target.lerp(_camGoalTarget, 1 - Math.exp(-5.4 * delta));
         } else if (transitionActiveRef.current) {
           camera.position.lerp(_camGoalPos, 1 - Math.exp(-5.5 * delta));
           controls.target.lerp(_camGoalTarget, 1 - Math.exp(-5.5 * delta));
@@ -3076,7 +3913,36 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
         }
       }
 
+      if (followPresetRef.current && Math.abs(camera.fov - targetFov) > 0.02) {
+        camera.fov = THREE.MathUtils.damp(camera.fov, targetFov, 6.0, delta);
+        camera.updateProjectionMatrix();
+      }
+
+      if (mobileExplorationStateRef.current === 'RETURNING_TO_LOCKED') {
+        const posDist = camera.position.distanceTo(_camGoalPos);
+        const targetDist = controls.target.distanceTo(_camGoalTarget);
+        const fovDiff = Math.abs(camera.fov - targetFov);
+        if (posDist < 0.045 && targetDist < 0.045 && fovDiff < 0.35) {
+          camera.position.copy(_camGoalPos);
+          controls.target.copy(_camGoalTarget);
+          if (fovDiff > 0.005) {
+            camera.fov = targetFov;
+            camera.updateProjectionMatrix();
+          }
+          transitionActiveRef.current = false;
+          mobileStateMachineRef.current?.completeReturnToLocked();
+        }
+      }
+
       controls.update();
+
+      // Smart room-wall collision clamping (prevents clipping outside office walls/floor/ceiling)
+      camera.position.x = THREE.MathUtils.clamp(camera.position.x, -2.95, 2.75);
+      camera.position.y = THREE.MathUtils.clamp(camera.position.y, -0.45, 2.28);
+      camera.position.z = THREE.MathUtils.clamp(camera.position.z, -1.92, 4.15);
+      controls.target.x = THREE.MathUtils.clamp(controls.target.x, -1.45, 1.45);
+      controls.target.y = THREE.MathUtils.clamp(controls.target.y, -0.32, 1.35);
+      controls.target.z = THREE.MathUtils.clamp(controls.target.z, -1.25, 1.35);
 
       renderer.render(scene, camera);
 
@@ -3091,11 +3957,30 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
 
     return () => {
       disposed = true;
+      cancelSpeechAudio();
       unsubscribePhotos();
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       resizeObserver.disconnect();
+      controls.removeEventListener('start', handleControlsStart);
+      controls.removeEventListener('change', handleControlsChange);
+      controls.removeEventListener('end', handleControlsEnd);
+      renderer.domElement.removeEventListener('pointerdown', handlePointerDown);
       renderer.domElement.removeEventListener('pointermove', handlePointerMove);
+      renderer.domElement.removeEventListener('pointerup', handlePointerUp);
+      renderer.domElement.removeEventListener(
+        'pointercancel',
+        handlePointerCancel
+      );
+      renderer.domElement.removeEventListener(
+        'lostpointercapture',
+        handlePointerCancel
+      );
+      renderer.domElement.removeEventListener(
+        'touchcancel',
+        handleTouchCancelDom
+      );
+      renderer.domElement.removeEventListener('wheel', handleWheel);
       renderer.domElement.removeEventListener(
         'pointerleave',
         handlePointerLeave
@@ -3104,6 +3989,9 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
         'webglcontextlost',
         handleContextLost
       );
+      window.removeEventListener('blur', handleWindowBlurOrHide);
+      document.removeEventListener('visibilitychange', handleWindowBlurOrHide);
+      activeControlPointers.clear();
       controlsRef.current = null;
       rendererDomRef.current = null;
       controls.dispose();
@@ -3162,7 +4050,53 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
       label: copy.camOverhead,
       icon: <Maximize2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
     },
+    {
+      id: 'operator_face',
+      label: copy.camOperatorFace,
+      icon: <MessageSquare className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
+    },
+    {
+      id: 'hands_desk',
+      label: copy.camHandsDesk,
+      icon: <Hand className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
+    },
   ];
+
+  const activityOptions: {
+    id: OperatorActivityMode;
+    label: string;
+    icon: React.ReactNode;
+  }[] = [
+    {
+      id: 'auto',
+      label: copy.activityAuto,
+      icon: <Shuffle className="w-3 h-3 shrink-0" aria-hidden="true" />,
+    },
+    {
+      id: 'typing',
+      label: copy.activityTyping,
+      icon: <Keyboard className="w-3 h-3 shrink-0" aria-hidden="true" />,
+    },
+    {
+      id: 'mouse',
+      label: copy.activityMouse,
+      icon: <Mouse className="w-3 h-3 shrink-0" aria-hidden="true" />,
+    },
+    {
+      id: 'speaking',
+      label: copy.activitySpeaking,
+      icon: <MessageSquare className="w-3 h-3 shrink-0" aria-hidden="true" />,
+    },
+  ];
+
+  const liveActivityLabel =
+    liveActivity === 'typing'
+      ? copy.statusTyping
+      : liveActivity === 'mouse'
+        ? copy.statusMouse
+        : liveActivity === 'speaking'
+          ? copy.statusSpeaking
+          : copy.statusReading;
 
   const interactionOptions: { id: InteractionMoodMode; label: string }[] = [
     { id: 'auto', label: copy.storyAuto },
@@ -3293,6 +4227,29 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
 
             <button
               type="button"
+              onClick={() => setVoiceEnabled((prev) => !prev)}
+              aria-pressed={voiceEnabled}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-wave-700 ${
+                voiceEnabled
+                  ? 'border-wave-700 bg-wave-50 text-wave-800'
+                  : 'border-dawn-300 bg-dawn-50 text-dawn-700 hover:border-wave-700 hover:text-wave-800'
+              }`}
+            >
+              {voiceEnabled ? (
+                <>
+                  <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>{copy.voiceOnLabel ?? 'Voice On'}</span>
+                </>
+              ) : (
+                <>
+                  <VolumeX className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>{copy.voiceOffLabel ?? 'Voice Muted'}</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
               onClick={() => setControlsCollapsed((prev) => !prev)}
               aria-expanded={!controlsCollapsed}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-dawn-300 bg-dawn-50 text-xs font-medium text-dawn-800 hover:border-wave-700 hover:text-wave-800 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-wave-700"
@@ -3311,104 +4268,232 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
         </div>
       </div>
 
-      {/* Full-Width / Full-Viewport 3D WebGL Stage (Double-click toggles 3D orbit/zoom vs page scroll lock) */}
+      {/* Full-Width / Full-Viewport 3D WebGL Stage (Desktop double-click toggles 3D lock; Mobile double-tap enters timed Smart Exploration) */}
       <div
         onDoubleClick={() => {
           if (webglUnavailable) return;
           if (performance.now() - lastTouchToggleMsRef.current < 450) return;
-          setIs3dInteractive((prev) => !prev);
+          if (isMobileExplorationContext(stageSizeRef.current.width)) {
+            mobileStateMachineRef.current?.activateFromDoubleTap();
+          } else {
+            setIs3dInteractive((prev) => !prev);
+          }
         }}
         onTouchStartCapture={(e) => {
           if (webglUnavailable) return;
-          if (e.touches.length !== 1) {
-            touchGestureMovedRef.current = true;
-            return;
-          }
           const touch = e.touches[0];
-          touchGestureMovedRef.current = false;
-          touchStartPosRef.current = {
+          if (!touch) return;
+          touchDoubleTapRef.current.onTouchStart({
             x: touch.clientX,
             y: touch.clientY,
-          };
+            timeMs: performance.now(),
+            touchCount: e.touches.length,
+          });
         }}
         onTouchMoveCapture={(e) => {
-          if (touchGestureMovedRef.current || e.touches.length !== 1) {
-            touchGestureMovedRef.current = true;
-            return;
-          }
           const touch = e.touches[0];
-          const moveDist = Math.hypot(
-            touch.clientX - touchStartPosRef.current.x,
-            touch.clientY - touchStartPosRef.current.y
-          );
-          if (moveDist > 14) {
-            touchGestureMovedRef.current = true;
-          }
+          if (!touch) return;
+          touchDoubleTapRef.current.onTouchMove({
+            x: touch.clientX,
+            y: touch.clientY,
+            timeMs: performance.now(),
+            touchCount: e.touches.length,
+          });
         }}
         onTouchEndCapture={(e) => {
-          if (webglUnavailable || touchGestureMovedRef.current) return;
+          if (webglUnavailable) return;
           const touch = e.changedTouches[0];
           if (!touch) return;
-          const moveDist = Math.hypot(
-            touch.clientX - touchStartPosRef.current.x,
-            touch.clientY - touchStartPosRef.current.y
-          );
-          if (moveDist > 14) return;
-          const now = performance.now();
-          const prev = lastTouchTapRef.current;
-          const dist = Math.hypot(
-            touch.clientX - prev.x,
-            touch.clientY - prev.y
-          );
-          if (now - prev.time < 340 && dist < 36) {
-            lastTouchToggleMsRef.current = now;
-            setIs3dInteractive((active) => !active);
-            lastTouchTapRef.current = { time: 0, x: 0, y: 0 };
-          } else {
-            lastTouchTapRef.current = {
-              time: now,
-              x: touch.clientX,
-              y: touch.clientY,
-            };
+          const isDoubleTap = touchDoubleTapRef.current.onTouchEnd({
+            x: touch.clientX,
+            y: touch.clientY,
+            timeMs: performance.now(),
+            touchCount: e.touches.length,
+          });
+          if (isDoubleTap) {
+            lastTouchToggleMsRef.current = performance.now();
+            if (isMobileExplorationContext(stageSizeRef.current.width)) {
+              mobileStateMachineRef.current?.activateFromDoubleTap();
+            } else {
+              setIs3dInteractive((active) => !active);
+            }
           }
         }}
-        className="relative w-full h-[calc(100svh-8rem)] min-h-[480px] sm:min-h-[560px] lg:h-[calc(100svh-4rem)] bg-dawn-200 overflow-hidden"
+        onTouchCancelCapture={() => {
+          touchDoubleTapRef.current.onTouchCancel();
+        }}
+        style={{
+          touchAction: controlsInteractive ? 'none' : 'pan-y',
+        }}
+        className="relative w-full h-[calc(100svh-7.25rem)] min-h-[260px] [@media(min-width:640px)_and_(min-height:600px)]:min-h-[540px] lg:h-[calc(100svh-4rem)] bg-dawn-200 overflow-hidden"
       >
         <div
           ref={mountRef}
           className={`w-full h-full ${
-            is3dInteractive
+            controlsInteractive
               ? 'cursor-grab active:cursor-grabbing'
               : 'cursor-pointer'
           }`}
         />
 
-        {/* Scroll-Safe Shield when locked (Double-click enters 3D orbit/zoom; single scroll/swipe scrolls page) */}
-        {!is3dInteractive && !webglUnavailable && (
+        {/* Initial Mobile Frosted-Glass Discoverability Hint (Non-intercepting) */}
+        <MobileExploreGlassHint
+          mounted={discoverHintMounted}
+          visible={discoverHintVisible}
+          title={copy.mobileDiscoverTitle}
+          subtitle={copy.mobileDiscoverSubtitle}
+        />
+
+        {/* Scroll-Safe Shield when locked (Double-click / double-tap enters 3D orbit/zoom; single scroll/swipe scrolls page) */}
+        {!controlsInteractive && !webglUnavailable && (
           <div
             style={{ touchAction: 'pan-y' }}
-            className="absolute inset-0 z-10 flex items-end justify-center pb-4 px-4 pointer-events-auto cursor-pointer"
+            className="absolute inset-0 z-10 pointer-events-auto cursor-pointer"
           >
-            <div className="pointer-events-none rounded-lg bg-[#081523]/80 border border-white/20 px-3.5 py-2 text-[11px] font-medium text-white shadow-sm">
-              {copy.touchLockHint}
-            </div>
+            {!hudVisible && (
+              <div className="flex h-full items-end justify-center pb-4 px-4 pointer-events-none">
+                <div className="rounded-lg bg-[#081523]/84 border border-white/20 px-3.5 py-2 text-[11px] font-medium text-white shadow-sm">
+                  {isMobileViewport
+                    ? (copy.mobileTouchLockHint ?? copy.touchLockHint)
+                    : copy.touchLockHint}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
-        {/* Active 3D Interaction Indicator / Lock Button (Double-click anywhere or click to lock & scroll page) */}
-        {is3dInteractive && !webglUnavailable && (
+        {/* Active 3D Interaction Indicator / Lock Button */}
+        {controlsInteractive && !webglUnavailable && (
           <button
             type="button"
             onClick={(e) => {
               e.stopPropagation();
               setIs3dInteractive(false);
+              mobileStateMachineRef.current?.requestManualLock();
             }}
             onDoubleClick={(e) => e.stopPropagation()}
             onTouchEndCapture={(e) => e.stopPropagation()}
             className="absolute top-3 right-3 z-20 inline-flex items-center gap-1.5 rounded-lg bg-[#081523]/90 border border-white/25 px-3 py-1.5 text-xs font-medium text-white shadow-md hover:bg-wave-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
           >
-            <span>{copy.touchExitLabel}</span>
+            <Unlock className="w-3.5 h-3.5 text-sky-300" aria-hidden="true" />
+            <span>
+              {mobileExploreActive
+                ? (copy.mobileExploreExitLabel ?? copy.touchExitLabel)
+                : copy.touchExitLabel}
+            </span>
           </button>
+        )}
+
+        {/* Sleek Collapsible Translucent HUD Dock inside bottom of 3D Stage (Zero backdrop-filter over WebGL) */}
+        {!webglUnavailable && glbLoaded && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
+            onTouchStartCapture={(e) => e.stopPropagation()}
+            onTouchMoveCapture={(e) => e.stopPropagation()}
+            onTouchEndCapture={(e) => e.stopPropagation()}
+            className="absolute inset-x-3 bottom-3 z-20 flex flex-col items-center gap-1.5 pointer-events-none"
+          >
+            {hudVisible ? (
+              <div className="pointer-events-auto w-full max-w-[1060px] rounded-xl bg-[#071422]/86 border border-white/18 px-3 py-2 text-white shadow-xl">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  {/* Live Activity Status & Workstation Mode Pills */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="inline-flex items-center gap-1.5 rounded-md bg-white/8 border border-white/12 px-2 py-1 text-[11px] font-medium text-sky-200">
+                      <span
+                        className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0"
+                        aria-hidden="true"
+                      />
+                      <span>{liveActivityLabel}</span>
+                    </span>
+
+                    <div className="inline-flex items-center gap-0.5 rounded-lg bg-white/6 p-0.5 border border-white/12">
+                      {activityOptions.map((act) => {
+                        const active = activityMode === act.id;
+                        return (
+                          <button
+                            key={act.id}
+                            type="button"
+                            onClick={() => {
+                              setIsPaused(false);
+                              setActivityMode(act.id);
+                            }}
+                            aria-pressed={active}
+                            className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                              active
+                                ? 'bg-wave-600 text-white shadow-xs'
+                                : 'text-slate-300 hover:text-white hover:bg-white/8'
+                            }`}
+                          >
+                            {act.icon}
+                            <span>{act.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Quick Camera Angle Presets */}
+                  <div className="flex flex-wrap items-center gap-1">
+                    {cameraPresets.map((preset) => {
+                      const active = activePreset === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => triggerPreset(preset.id)}
+                          aria-pressed={active}
+                          className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                            active
+                              ? 'bg-sky-500/25 border border-sky-300/50 text-white'
+                              : 'border border-transparent text-slate-300 hover:text-white hover:bg-white/8'
+                          }`}
+                        >
+                          {preset.icon}
+                          <span className="hidden sm:inline">{preset.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Viewport Action Controls + HUD Collapse */}
+                  <div className="flex items-center gap-1.5">
+                    {!is3dInteractive && (
+                      <button
+                        type="button"
+                        onClick={() => setIs3dInteractive(true)}
+                        className="inline-flex items-center gap-1 rounded-md bg-white/10 hover:bg-white/20 border border-white/15 px-2 py-1 text-[11px] font-medium text-sky-100 whitespace-nowrap"
+                        title={copy.touchLockHint}
+                      >
+                        <Lock className="w-3 h-3" aria-hidden="true" />
+                        <span className="hidden md:inline">3D</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => setHudVisible(false)}
+                      title={copy.hudHide}
+                      aria-label={copy.hudHide}
+                      className="inline-flex items-center gap-1 rounded-md bg-white/8 hover:bg-white/18 border border-white/12 px-2 py-1 text-[11px] font-medium text-slate-200 whitespace-nowrap"
+                    >
+                      <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span className="hidden lg:inline">{copy.hudHide}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setHudVisible(true)}
+                className="pointer-events-auto inline-flex items-center gap-1.5 rounded-lg bg-[#071422]/85 border border-white/20 px-3 py-1.5 text-[11px] font-medium text-white shadow-lg hover:bg-[#0c2136]"
+              >
+                <ChevronUp className="w-3.5 h-3.5 text-sky-300" aria-hidden="true" />
+                <span>{copy.hudShow}</span>
+              </button>
+            )}
+          </div>
         )}
 
         {/* Optical Eye-Scan Loading Overlay while GLB Rig Initializes */}
@@ -3587,32 +4672,62 @@ export const EyeTrackerScene: React.FC<EyeTrackerSceneProps> = ({
             </div>
           </div>
 
-          {/* Row 2B: Character ↔ Camera Q&A & Facial Mood Controls */}
-          <div className="pt-4 border-t border-dawn-200 flex flex-wrap items-center justify-between gap-3">
-            <span className="flex items-center gap-1.5 text-xs font-medium text-dawn-600">
-              <MessageSquare className="w-3.5 h-3.5 text-wave-700" aria-hidden="true" />
-              <span>{copy.storyLabel}</span>
-            </span>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {interactionOptions.map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => {
-                    setIsPaused(false);
-                    setMode('calibration');
-                    setInteractionMode(opt.id);
-                  }}
-                  aria-pressed={interactionMode === opt.id}
-                  className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                    interactionMode === opt.id
-                      ? 'bg-wave-700 text-white border-wave-700 shadow-xs'
-                      : 'bg-white text-dawn-700 border-dawn-300 hover:border-wave-600'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
+          {/* Row 2B: Character ↔ Camera Q&A, Workstation Activity & Facial Mood Controls */}
+          <div className="pt-4 border-t border-dawn-200 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="flex items-center gap-1.5 text-xs font-medium text-dawn-600">
+                <MessageSquare className="w-3.5 h-3.5 text-wave-700" aria-hidden="true" />
+                <span>{copy.storyLabel}</span>
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {interactionOptions.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      setIsPaused(false);
+                      setMode('calibration');
+                      setInteractionMode(opt.id);
+                    }}
+                    aria-pressed={interactionMode === opt.id}
+                    className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      interactionMode === opt.id
+                        ? 'bg-wave-700 text-white border-wave-700 shadow-xs'
+                        : 'bg-white text-dawn-700 border-dawn-300 hover:border-wave-600'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="flex items-center gap-1.5 text-xs font-medium text-dawn-600">
+                <Hand className="w-3.5 h-3.5 text-wave-700" aria-hidden="true" />
+                <span>{copy.activityLabel}</span>
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {activityOptions.map((act) => (
+                  <button
+                    key={act.id}
+                    type="button"
+                    onClick={() => {
+                      setIsPaused(false);
+                      setActivityMode(act.id);
+                    }}
+                    aria-pressed={activityMode === act.id}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      activityMode === act.id
+                        ? 'bg-wave-700 text-white border-wave-700 shadow-xs'
+                        : 'bg-white text-dawn-700 border-dawn-300 hover:border-wave-600'
+                    }`}
+                  >
+                    {act.icon}
+                    <span>{act.label}</span>
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
 
